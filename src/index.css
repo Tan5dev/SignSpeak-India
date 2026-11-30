@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Outfit", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: #060d1a;
+    color: #f1f5f9;
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Dark Navy & Cyan Glassmorphism Surfaces */
+.glass-panel {
+  background: linear-gradient(155deg, rgba(15, 29, 54, 0.78) 0%, rgba(9, 19, 38, 0.88) 100%);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid rgba(56, 189, 248, 0.16);
+}
+
+.glass-panel-subtle {
+  background: rgba(11, 22, 43, 0.62);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(148, 163, 184, 0.14);
+}
+
+.glass-nav {
+  background: rgba(6, 13, 26, 0.82);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.14);
+}
+
+/* Subtle ambient atmospheric navy-cyan backdrop without hyper-saturated neon */
+.navy-cyan-backdrop {
+  background-color: #060d1a;
+  background-image:
+    radial-gradient(ellipse 65% 45% at 15% -5%, rgba(14, 116, 144, 0.22), transparent 70%),
+    radial-gradient(ellipse 50% 40% at 88% 8%, rgba(6, 182, 212, 0.12), transparent 65%);
+}
+
+/* Accessibility: Clear focus rings */
+:focus-visible {
+  outline: 2px solid #22d3ee;
+  outline-offset: 2px;
+}
+
+/* Respect user motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

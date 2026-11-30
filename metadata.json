@@ -1,0 +1,6 @@
+{
+  "name": "SignSpeak India",
+  "description": "An accessibility-focused Indian Sign Language (ISL) communication assistant using browser-based MediaPipe hand landmark tracking, modular ML recognition architecture, and English text-to-speech.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
