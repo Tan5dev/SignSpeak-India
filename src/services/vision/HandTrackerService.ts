@@ -103,23 +103,35 @@ export class HandTrackerService {
       return [];
     }
 
-    return result.landmarks.map((landmarks: NormalizedLandmark[], index: number) => {
-      const handednessInfo = result.handedness?.[index]?.[0];
-      const rawName = handednessInfo?.categoryName;
-      const handedness: 'Left' | 'Right' | 'Unknown' =
-        rawName === 'Left' || rawName === 'Right' ? rawName : 'Unknown';
+    const mapped: DetectedHand[] = result.landmarks
+      .slice(0, 2)
+      .map((landmarks: NormalizedLandmark[], index: number) => {
+        const handednessInfo = result.handedness?.[index]?.[0];
+        const rawName = handednessInfo?.categoryName;
+        const handedness: 'Left' | 'Right' | 'Unknown' =
+          rawName === 'Left' || rawName === 'Right' ? rawName : 'Unknown';
 
-      return {
-        landmarks: landmarks.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
-        worldLandmarks: result.worldLandmarks?.[index]?.map((pt) => ({
-          x: pt.x,
-          y: pt.y,
-          z: pt.z,
-        })),
-        handedness,
-        score: handednessInfo?.score ?? 0,
-      };
+        return {
+          landmarks: landmarks.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
+          worldLandmarks: result.worldLandmarks?.[index]?.map((pt) => ({
+            x: pt.x,
+            y: pt.y,
+            z: pt.z,
+          })),
+          handedness,
+          score: handednessInfo?.score ?? 0,
+        };
+      });
+
+    // Deterministic Left-before-Right ordering (tie-broken by wrist x coordinate)
+    mapped.sort((a, b) => {
+      const rankA = a.handedness === 'Left' ? 0 : a.handedness === 'Right' ? 1 : 2;
+      const rankB = b.handedness === 'Left' ? 0 : b.handedness === 'Right' ? 1 : 2;
+      if (rankA !== rankB) return rankA - rankB;
+      return (a.landmarks[0]?.x ?? 0) - (b.landmarks[0]?.x ?? 0);
     });
+
+    return mapped;
   }
 
   public dispose(): void {

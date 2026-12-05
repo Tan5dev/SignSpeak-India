@@ -31,7 +31,12 @@ import { islRecognitionEngine } from '../services/recognition/ISLGestureRecogniz
 import { TfjsISLModel } from '../services/recognition/TfjsISLModel';
 import { speechService } from '../services/speech/SpeechService';
 import type {
+  CategoryPredictionCandidate,
   DetectedHand,
+  GestureCategory,
+  ModelReadinessState,
+  RecognitionMode,
+  RecognitionOutput,
   RecognitionStatus,
   TranslationHistoryItem,
 } from '../types/isl';
@@ -61,20 +66,31 @@ export const LiveTranslatorPage: React.FC = () => {
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
 
-  // Translation history & ML integration state
+  // Translation history & dual-slot ML integration state
   const [history, setHistory] = useState<TranslationHistoryItem[]>([]);
-  const [modelVersionTag, setModelVersionTag] = useState<string>(
-    () => islRecognitionEngine.getModelMetadata().version
+  const [recognitionMode, setRecognitionMode] = useState<RecognitionMode>(() =>
+    islRecognitionEngine.getMode()
+  );
+  const [slotReadiness, setSlotReadiness] = useState<Record<GestureCategory, ModelReadinessState>>(
+    () => ({
+      ISL_SIGN: islRecognitionEngine.getSlotReadiness('ISL_SIGN'),
+      HAND_ACTION: islRecognitionEngine.getSlotReadiness('HAND_ACTION'),
+    })
   );
   const [isModelConnected, setIsModelConnected] = useState<boolean>(() =>
     islRecognitionEngine.hasConnectedModel()
   );
-  const [isLoadingModel, setIsLoadingModel] = useState<boolean>(false);
+  const [loadingSlot, setLoadingSlot] = useState<GestureCategory | null>(null);
   const [modelLoadError, setModelLoadError] = useState<string | null>(null);
-  const [confidenceThreshold, setConfidenceThreshold] = useState<number>(0.65);
+  const [islConfidenceThreshold, setIslConfidenceThreshold] = useState<number>(0.65);
+  const [actionConfidenceThreshold, setActionConfidenceThreshold] = useState<number>(0.68);
   const [cooldownMs, setCooldownMs] = useState<number>(2200);
   const [autoSpeakStabilized, setAutoSpeakStabilized] = useState<boolean>(true);
   const [inferenceLatencyMs, setInferenceLatencyMs] = useState<number | null>(null);
+  const [recognizedCategory, setRecognizedCategory] = useState<GestureCategory | null>(null);
+  const [outcomeTag, setOutcomeTag] = useState<RecognitionOutput['outcomeTag'] | null>(null);
+  const [isCalibratedResult, setIsCalibratedResult] = useState<boolean | null>(null);
+  const [categoryCandidates, setCategoryCandidates] = useState<CategoryPredictionCandidate[]>([]);
 
   // Continuous ISL Segmentation (Phase 6)
   const [showContinuousPanel, setShowContinuousPanel] = useState<boolean>(false);
@@ -83,7 +99,8 @@ export const LiveTranslatorPage: React.FC = () => {
   const [continuousTokens, setContinuousTokens] = useState<ContinuousSignToken[]>([]);
 
   const lastEvalTimeRef = useRef<number>(0);
-  const modelFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const islFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const actionFilesInputRef = useRef<HTMLInputElement | null>(null);
   const continuousSessionRef = useRef<ContinuousISLSession>(
     new ContinuousISLSession({ confidenceThreshold: 0.65 })
   );
@@ -104,11 +121,25 @@ export const LiveTranslatorPage: React.FC = () => {
   }, [speechRate]);
 
   useEffect(() => {
-    islRecognitionEngine.configure({ confidenceThreshold, cooldownMs });
-  }, [confidenceThreshold, cooldownMs]);
+    islRecognitionEngine.configure({
+      islConfidenceThreshold,
+      actionConfidenceThreshold,
+      cooldownMs,
+    });
+  }, [islConfidenceThreshold, actionConfidenceThreshold, cooldownMs]);
+
+  const syncEngineSnapshot = useCallback(() => {
+    setSlotReadiness({
+      ISL_SIGN: islRecognitionEngine.getSlotReadiness('ISL_SIGN'),
+      HAND_ACTION: islRecognitionEngine.getSlotReadiness('HAND_ACTION'),
+    });
+    setIsModelConnected(islRecognitionEngine.hasConnectedModel());
+  }, []);
 
   const hasConnectedModel = isModelConnected;
-  const modelMeta = islRecognitionEngine.getModelMetadata();
+  const islModelMeta = islRecognitionEngine.getModelMetadata('ISL_SIGN');
+  const actionModelMeta = islRecognitionEngine.getModelMetadata('HAND_ACTION');
+  const modeReadiness = islRecognitionEngine.getReadinessForMode(recognitionMode);
 
   // Load English TTS voices
   useEffect(() => {
@@ -135,7 +166,13 @@ export const LiveTranslatorPage: React.FC = () => {
   }, []);
 
   const appendHistory = useCallback(
-    (text: string, conf: number | null, source: 'isl-model' | 'speech-test', handCount: number) => {
+    (
+      text: string,
+      conf: number | null,
+      source: 'isl-model' | 'speech-test',
+      handCount: number,
+      category?: GestureCategory
+    ) => {
       const clean = text.trim();
       if (!clean) return;
       setHistory((prev) => {
@@ -144,6 +181,7 @@ export const LiveTranslatorPage: React.FC = () => {
           text: clean,
           confidence: conf,
           source,
+          category,
           timestamp: Date.now(),
           handCount,
         };
@@ -174,26 +212,41 @@ export const LiveTranslatorPage: React.FC = () => {
         setRecognitionStatus('no_hand');
         setStatusDetail('No hand detected. Position one or both hands clearly in view.');
         setConfidence(null);
+        setOutcomeTag(null);
+        setCategoryCandidates([]);
         return;
       }
 
-      void islRecognitionEngine.evaluate(hands).then((evalResult) => {
+      void islRecognitionEngine.evaluate(hands, timestampMs).then((evalResult) => {
         if (typeof evalResult.inferenceLatencyMs === 'number') {
           setInferenceLatencyMs(evalResult.inferenceLatencyMs);
         }
+        setOutcomeTag(evalResult.outcomeTag ?? null);
+        setCategoryCandidates(evalResult.categoryCandidates ?? []);
+        setIsCalibratedResult(
+          typeof evalResult.isCalibrated === 'boolean' ? evalResult.isCalibrated : null
+        );
 
         if (evalResult.status === 'model_not_connected') {
           setRecognitionStatus('landmarks_no_model');
-          setStatusDetail('Landmarks detected – recognition model not connected');
+          setStatusDetail(evalResult.message);
           setConfidence(null);
+          setRecognizedCategory(null);
         } else if (evalResult.status === 'unknown_sign') {
           setRecognitionStatus('unknown_sign');
           setStatusDetail(evalResult.message);
           setConfidence(evalResult.confidence);
+          setRecognizedCategory(evalResult.category ?? null);
+        } else if (evalResult.status === 'ambiguous_sign') {
+          setRecognitionStatus('ambiguous_sign');
+          setStatusDetail(evalResult.message);
+          setConfidence(evalResult.confidence);
+          setRecognizedCategory(null);
         } else if (evalResult.status === 'recognized' && evalResult.recognizedText) {
           setRecognitionStatus('recognized');
           setStatusDetail(evalResult.message);
           setConfidence(evalResult.confidence);
+          setRecognizedCategory(evalResult.category ?? null);
           setRecognizedText(evalResult.recognizedText);
 
           if (evalResult.isNewStabilizedEvent) {
@@ -201,7 +254,8 @@ export const LiveTranslatorPage: React.FC = () => {
               evalResult.recognizedText,
               evalResult.confidence,
               'isl-model',
-              hands.length
+              hands.length,
+              evalResult.category
             );
             if (autoSpeakRef.current && speechService.isSupported()) {
               speechService.speak(evalResult.recognizedText, {
@@ -231,6 +285,10 @@ export const LiveTranslatorPage: React.FC = () => {
     setBoundaryState('idle');
     setMotionEnergy(0);
     setConfidence(null);
+    setOutcomeTag(null);
+    setRecognizedCategory(null);
+    setIsCalibratedResult(null);
+    setCategoryCandidates([]);
     setInferenceLatencyMs(null);
     setRecognitionStatus('camera_off');
     setStatusDetail(
@@ -314,36 +372,48 @@ export const LiveTranslatorPage: React.FC = () => {
     setIsSpeaking(false);
   };
 
-  const handleUploadTfjsBundle = async (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleChangeRecognitionMode = (nextMode: RecognitionMode) => {
+    islRecognitionEngine.setMode(nextMode);
+    setRecognitionMode(nextMode);
+    syncEngineSnapshot();
+    setOutcomeTag(null);
+    setCategoryCandidates([]);
+  };
+
+  const handleUploadTfjsBundle = async (
+    event: React.ChangeEvent<HTMLInputElement>,
+    slotCategory: GestureCategory
+  ) => {
     const fileList = event.target.files;
     if (!fileList || fileList.length === 0) return;
-    setIsLoadingModel(true);
+    setLoadingSlot(slotCategory);
     setModelLoadError(null);
 
     try {
-      const tfjsModel = await TfjsISLModel.fromBrowserFiles(fileList);
-      await islRecognitionEngine.registerModel(tfjsModel);
-      setIsModelConnected(islRecognitionEngine.hasConnectedModel());
-      setModelVersionTag(tfjsModel.metadata.version);
+      const tfjsModel = await TfjsISLModel.fromBrowserFiles(fileList, slotCategory);
+      await islRecognitionEngine.registerModel(tfjsModel, slotCategory);
+      syncEngineSnapshot();
       setStatusDetail(
-        `Loaded ${tfjsModel.metadata.name} v${tfjsModel.metadata.version} (${tfjsModel.metadata.supportedLabels.length} signs).`
+        `Loaded ${slotCategory} model ${tfjsModel.metadata.name} v${tfjsModel.metadata.version} (${tfjsModel.metadata.supportedLabels.length} classes).`
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load TensorFlow.js bundle.';
       setModelLoadError(msg);
     } finally {
-      setIsLoadingModel(false);
+      setLoadingSlot(null);
       event.target.value = '';
     }
   };
 
-  const handleDisconnectModel = () => {
-    islRecognitionEngine.disconnectModel();
-    setIsModelConnected(false);
-    setModelVersionTag('0.0.0');
-    setRecognizedText('');
-    setConfidence(null);
-    setInferenceLatencyMs(null);
+  const handleDisconnectModel = (slotCategory: GestureCategory) => {
+    islRecognitionEngine.disconnectModel(slotCategory);
+    syncEngineSnapshot();
+    if (!islRecognitionEngine.hasConnectedModel()) {
+      setRecognizedText('');
+      setConfidence(null);
+      setRecognizedCategory(null);
+      setInferenceLatencyMs(null);
+    }
     setModelLoadError(null);
   };
 
@@ -360,19 +430,30 @@ export const LiveTranslatorPage: React.FC = () => {
       case 'landmarks_no_model':
         return {
           icon: <Hand className="w-4 h-4 text-amber-300 shrink-0" />,
-          label: 'Landmarks Detected',
+          label:
+            outcomeTag === 'MODEL_NOT_LOADED'
+              ? 'MODEL_NOT_LOADED'
+              : outcomeTag === 'MODEL_NOT_TRAINED'
+                ? 'MODEL_NOT_TRAINED'
+                : 'Landmarks Detected',
           toneClass: 'text-amber-200 border-amber-400/30 bg-amber-400/10',
         };
       case 'unknown_sign':
         return {
           icon: <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />,
-          label: 'Unknown / Low Confidence',
+          label: 'UNKNOWN',
           toneClass: 'text-amber-200 border-amber-400/30 bg-amber-400/10',
+        };
+      case 'ambiguous_sign':
+        return {
+          icon: <AlertTriangle className="w-4 h-4 text-rose-300 shrink-0" />,
+          label: 'AMBIGUOUS',
+          toneClass: 'text-rose-200 border-rose-400/30 bg-rose-500/10',
         };
       case 'recognized':
         return {
           icon: <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />,
-          label: 'Recognized',
+          label: recognizedCategory ? `Recognized · ${recognizedCategory}` : 'Recognized',
           toneClass: 'text-emerald-200 border-emerald-400/30 bg-emerald-400/10',
         };
       case 'no_hand':
@@ -404,62 +485,45 @@ export const LiveTranslatorPage: React.FC = () => {
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="space-y-1.5">
           <p className="text-xs font-medium text-cyan-300 tracking-wide">
-            Real-Time Browser Hand Tracking
+            Unified Browser Hand Tracking & Dual-Category Recognition
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-50 tracking-tight">
-            Live ISL Translator Workspace
+            Live SignSpeak Translator Workspace
           </h1>
           <p className="text-sm text-slate-300 max-w-2xl">
-            Captures up to two hands locally in your browser using MediaPipe Hand Landmarker and
-            routes landmark coordinates to a modular recognition interface.
+            Shared MediaPipe Hand Landmarker tracks up to two hands (Left/Right canonical order)
+            and routes 30-frame masked windows across ISL Signs, Hand Actions, or Auto arbitration.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <div className="text-xs text-slate-300 px-3 py-2 rounded-lg glass-panel-subtle flex items-center gap-2 font-mono tabular-nums">
-            <Cpu className="w-3.5 h-3.5 text-cyan-300" />
-            <span className="text-slate-400">Model:</span>
-            <span className={hasConnectedModel ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
-              {hasConnectedModel ? `${modelMeta.name} v${modelVersionTag}` : 'Not Connected'}
-            </span>
-            {inferenceLatencyMs !== null && (
-              <span className="text-cyan-300">· {inferenceLatencyMs} ms</span>
-            )}
-          </div>
-
-          <input
-            ref={modelFilesInputRef}
-            type="file"
-            multiple
-            accept=".json,.bin"
-            onChange={(e) => void handleUploadTfjsBundle(e)}
-            className="hidden"
-          />
-
-          <button
-            type="button"
-            disabled={isLoadingModel}
-            onClick={() => modelFilesInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border border-cyan-400/35 bg-cyan-400/15 text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          {/* 3-Mode Selector */}
+          <div
+            role="group"
+            aria-label="Recognition mode"
+            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#050C1B] border border-slate-800"
           >
-            {isLoadingModel ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Upload className="w-3.5 h-3.5" />
-            )}
-            <span>{hasConnectedModel ? 'Switch TF.js Model' : 'Load TF.js Model'}</span>
-          </button>
-
-          {hasConnectedModel && (
-            <button
-              type="button"
-              onClick={handleDisconnectModel}
-              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-rose-400/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <XCircle className="w-3.5 h-3.5" />
-              <span>Unload</span>
-            </button>
-          )}
+            {(
+              [
+                { id: 'ISL_SIGN', label: 'ISL Recognition' },
+                { id: 'HAND_ACTION', label: 'Action Recognition' },
+                { id: 'AUTO', label: 'Auto Recognition' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleChangeRecognitionMode(opt.id)}
+                className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  recognitionMode === opt.id
+                    ? 'bg-cyan-400 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:text-slate-100'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
 
           <button
             type="button"
@@ -483,6 +547,106 @@ export const LiveTranslatorPage: React.FC = () => {
             <span>{showModelContract ? 'Hide Contract' : 'Model API'}</span>
           </button>
         </div>
+      </div>
+
+      {/* Dual-Slot Model Readiness & TF.js Bundle Bar */}
+      <div className="glass-panel rounded-2xl p-4 grid grid-cols-1 md:grid-cols-2 gap-4">
+        <input
+          ref={islFilesInputRef}
+          type="file"
+          multiple
+          accept=".json,.bin"
+          onChange={(e) => void handleUploadTfjsBundle(e, 'ISL_SIGN')}
+          className="hidden"
+        />
+        <input
+          ref={actionFilesInputRef}
+          type="file"
+          multiple
+          accept=".json,.bin"
+          onChange={(e) => void handleUploadTfjsBundle(e, 'HAND_ACTION')}
+          className="hidden"
+        />
+
+        {(
+          [
+            {
+              category: 'ISL_SIGN' as const,
+              title: 'ISL_SIGN Classifier Slot',
+              meta: islModelMeta,
+              readiness: slotReadiness.ISL_SIGN,
+              inputRef: islFilesInputRef,
+            },
+            {
+              category: 'HAND_ACTION' as const,
+              title: 'HAND_ACTION Classifier Slot',
+              meta: actionModelMeta,
+              readiness: slotReadiness.HAND_ACTION,
+              inputRef: actionFilesInputRef,
+            },
+          ] as const
+        ).map((slot) => {
+          const isReady = slot.readiness === 'READY';
+          const isLoading = loadingSlot === slot.category;
+          const isActiveMode =
+            recognitionMode === 'AUTO' || recognitionMode === slot.category;
+          const calibratedFlag = slot.meta.calibration?.calibratedAtEvaluation === true;
+          return (
+            <div
+              key={slot.category}
+              className={`rounded-xl bg-[#050C1B] border px-4 py-3 flex flex-wrap items-center justify-between gap-3 ${
+                isActiveMode ? 'border-cyan-400/25' : 'border-slate-800/80 opacity-75'
+              }`}
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2 text-xs">
+                  <Cpu className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="font-semibold text-slate-100">{slot.title}</span>
+                  <span
+                    className={`font-mono font-medium ${
+                      isReady ? 'text-emerald-300' : 'text-amber-300'
+                    }`}
+                  >
+                    {slot.readiness}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
+                  {isReady
+                    ? `${slot.meta.name} v${slot.meta.version} · ${slot.meta.supportedLabels.length} classes · ${
+                        calibratedFlag ? 'Calibrated' : 'Uncalibrated softmax'
+                      }`
+                    : 'No trained TF.js bundle loaded — landmark pipeline runs honestly without predictions'}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={loadingSlot !== null}
+                  onClick={() => slot.inputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border border-cyan-400/35 bg-cyan-400/15 text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {isLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isReady ? 'Switch TF.js' : 'Load TF.js'}</span>
+                </button>
+                {isReady && (
+                  <button
+                    type="button"
+                    onClick={() => handleDisconnectModel(slot.category)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-rose-400/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20 transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Unload</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })}
       </div>
 
       {modelLoadError && (
@@ -731,22 +895,55 @@ export const LiveTranslatorPage: React.FC = () => {
               aria-live="polite"
               className="min-h-28 rounded-xl bg-[#050C1B] border border-cyan-400/15 p-4 flex flex-col justify-between gap-3"
             >
-              {recognizedText ? (
-                <p className="font-display text-2xl font-semibold text-cyan-200 leading-snug">
-                  {recognizedText}
-                </p>
+              {recognitionStatus === 'ambiguous_sign' ? (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-semibold text-rose-300">
+                    AMBIGUOUS · Cross-Model Conflict
+                  </p>
+                  <p className="text-xs text-slate-300 leading-relaxed">{statusDetail}</p>
+                  {categoryCandidates.length > 0 && (
+                    <p className="text-[11px] font-mono tabular-nums text-slate-400">
+                      {categoryCandidates
+                        .map(
+                          (c) =>
+                            `${c.category}: ${c.label} (${(c.calibratedConfidence * 100).toFixed(0)}%${
+                              c.isCalibrated ? '' : ' raw'
+                            })`
+                        )
+                        .join(' · ')}
+                    </p>
+                  )}
+                </div>
+              ) : recognitionStatus === 'unknown_sign' ? (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-semibold text-amber-300">
+                    UNKNOWN · Below Rejection Threshold
+                  </p>
+                  <p className="text-xs text-slate-300 leading-relaxed">{statusDetail}</p>
+                </div>
+              ) : recognizedText ? (
+                <div className="space-y-1.5">
+                  <p className="font-display text-2xl font-semibold text-cyan-200 leading-snug">
+                    {recognizedText}
+                  </p>
+                  <p className="text-[11px] font-mono text-slate-400">
+                    Category: {recognizedCategory ?? 'ISL_SIGN'} ·{' '}
+                    {isCalibratedResult ? 'Calibrated probability' : 'Uncalibrated softmax'}
+                    {inferenceLatencyMs !== null ? ` · ${inferenceLatencyMs} ms` : ''}
+                  </p>
+                </div>
               ) : (
                 <div className="space-y-1.5">
                   <p className="text-sm font-medium text-slate-200">
                     {detectedHands.length > 0 && !hasConnectedModel
-                      ? 'Landmarks detected – recognition model not connected'
-                      : 'No recognized ISL text yet'}
+                      ? `Landmarks detected – recognition model not connected (${modeReadiness})`
+                      : `No recognized gesture text (${modeReadiness})`}
                   </p>
                   <p className="text-xs text-slate-400 leading-relaxed">
-                    SignSpeak India does not guess gesture meanings without a trained ISL model.
-                    Connect a custom classifier in{' '}
-                    <code className="font-mono text-cyan-300">ISLGestureRecognizer.ts</code> to
-                    populate live predictions here.
+                    SignSpeak India never fabricates gesture predictions when models are{' '}
+                    <code className="font-mono text-cyan-300">{modeReadiness}</code>. Load a trained
+                    TF.js bundle above or register one via{' '}
+                    <code className="font-mono text-cyan-300">islRecognitionEngine</code>.
                   </p>
                 </div>
               )}
@@ -755,11 +952,13 @@ export const LiveTranslatorPage: React.FC = () => {
             {/* Confidence Indicator */}
             <div className="space-y-2">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-300 font-medium">Model Confidence</span>
+                <span className="text-slate-300 font-medium">
+                  {isCalibratedResult ? 'Calibrated Confidence' : 'Raw / Model Confidence'}
+                </span>
                 <span className="font-mono tabular-nums text-slate-200">
                   {confidence !== null
                     ? `${(confidence * 100).toFixed(1)}%`
-                    : 'N/A (No model connected)'}
+                    : `N/A (${modeReadiness})`}
                 </span>
               </div>
               <div
@@ -778,23 +977,42 @@ export const LiveTranslatorPage: React.FC = () => {
                 />
               </div>
 
-              {/* Threshold, Cooldown & Auto-Speak Controls */}
-              <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              {/* Category-Specific Thresholds, Cooldown & Auto-Speak Controls */}
+              <div className="pt-2 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-slate-400">
-                    <label htmlFor="conf-threshold-range">Min Confidence</label>
+                    <label htmlFor="isl-threshold-range">ISL Min Conf</label>
                     <span className="font-mono tabular-nums text-cyan-300">
-                      {Math.round(confidenceThreshold * 100)}%
+                      {Math.round(islConfidenceThreshold * 100)}%
                     </span>
                   </div>
                   <input
-                    id="conf-threshold-range"
+                    id="isl-threshold-range"
                     type="range"
                     min={0.45}
                     max={0.95}
                     step={0.05}
-                    value={confidenceThreshold}
-                    onChange={(e) => setConfidenceThreshold(Number(e.target.value))}
+                    value={islConfidenceThreshold}
+                    onChange={(e) => setIslConfidenceThreshold(Number(e.target.value))}
+                    className="w-full accent-cyan-400 cursor-pointer"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-slate-400">
+                    <label htmlFor="action-threshold-range">Action Min Conf</label>
+                    <span className="font-mono tabular-nums text-cyan-300">
+                      {Math.round(actionConfidenceThreshold * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="action-threshold-range"
+                    type="range"
+                    min={0.45}
+                    max={0.95}
+                    step={0.05}
+                    value={actionConfidenceThreshold}
+                    onChange={(e) => setActionConfidenceThreshold(Number(e.target.value))}
                     className="w-full accent-cyan-400 cursor-pointer"
                   />
                 </div>
@@ -982,7 +1200,9 @@ export const LiveTranslatorPage: React.FC = () => {
                         </span>
                         <span aria-hidden="true">·</span>
                         <span>
-                          {item.source === 'isl-model' ? 'ISL Model' : 'Speech Output'}
+                          {item.source === 'isl-model'
+                            ? `Model${item.category ? ` (${item.category})` : ''}`
+                            : 'Speech Output'}
                         </span>
                         {item.confidence !== null && (
                           <>

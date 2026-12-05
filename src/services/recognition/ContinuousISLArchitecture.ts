@@ -87,8 +87,11 @@ export function extractTemporalMovementFeatures(
   dtMs: number,
   timestampMs: number
 ): TemporalMotionMetrics {
-  const activeHandCount = (currVec[126] > 0.5 ? 1 : 0) + (currVec[127] > 0.5 ? 1 : 0);
-  if (!prevVec || prevVec.length !== DUAL_HAND_FEATURE_DIM || dtMs <= 0) {
+  const leftIdx = currVec.length >= DUAL_HAND_FEATURE_DIM ? 132 : 126;
+  const rightIdx = currVec.length >= DUAL_HAND_FEATURE_DIM ? 133 : 127;
+  const activeHandCount = (currVec[leftIdx] > 0.5 ? 1 : 0) + (currVec[rightIdx] > 0.5 ? 1 : 0);
+
+  if (!prevVec || prevVec.length !== currVec.length || dtMs <= 0) {
     return {
       timestampMs,
       motionEnergy: 0,
@@ -102,14 +105,14 @@ export function extractTemporalMovementFeatures(
   let sumSq = 0;
   let activeCoords = 0;
 
-  if (prevVec[126] > 0.5 && currVec[126] > 0.5) {
+  if (prevVec[leftIdx] > 0.5 && currVec[leftIdx] > 0.5) {
     for (let i = 0; i < 63; i += 1) {
       const d = currVec[i] - prevVec[i];
       sumSq += d * d;
     }
     activeCoords += 63;
   }
-  if (prevVec[127] > 0.5 && currVec[127] > 0.5) {
+  if (prevVec[rightIdx] > 0.5 && currVec[rightIdx] > 0.5) {
     for (let i = 63; i < 126; i += 1) {
       const d = currVec[i] - prevVec[i];
       sumSq += d * d;
@@ -119,11 +122,11 @@ export function extractTemporalMovementFeatures(
 
   const rmsDelta = activeCoords > 0 ? Math.sqrt(sumSq / activeCoords) : 0;
   const leftWristSpeed =
-    prevVec[126] > 0.5 && currVec[126] > 0.5
+    prevVec[leftIdx] > 0.5 && currVec[leftIdx] > 0.5
       ? Math.hypot(currVec[27] - prevVec[27], currVec[28] - prevVec[28]) / dtSec
       : 0;
   const rightWristSpeed =
-    prevVec[127] > 0.5 && currVec[127] > 0.5
+    prevVec[rightIdx] > 0.5 && currVec[rightIdx] > 0.5
       ? Math.hypot(currVec[90] - prevVec[90], currVec[91] - prevVec[91]) / dtSec
       : 0;
 
@@ -188,7 +191,7 @@ export class SignBoundaryDetector {
     this.endMotionThreshold = options?.endMotionThreshold ?? 0.22;
     this.settleFrameCount = options?.settleFrameCount ?? 5;
     this.minSegmentFrames = options?.minSegmentFrames ?? 6;
-    this.maxSegmentFrames = options?.maxSegmentFrames ?? 32;
+    this.maxSegmentFrames = options?.maxSegmentFrames ?? 30;
   }
 
   public getState(): BoundaryState {

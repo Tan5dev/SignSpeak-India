@@ -74,6 +74,11 @@
           "minLength": 1,
           "maxLength": 64
         },
+        "category": {
+          "type": "string",
+          "enum": ["ISL_SIGN", "HAND_ACTION"],
+          "description": "Gesture category differentiating ISL signs from general hand actions; legacy records default to ISL_SIGN."
+        },
         "label": {
           "type": "string",
           "minLength": 1,

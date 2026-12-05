@@ -116,9 +116,10 @@ export const SequencePreviewModal: React.FC<SequencePreviewModalProps> = ({
             <h2 id="sequence-preview-title" className="font-display text-xl font-semibold text-slate-50">
               {sequence.label}
             </h2>
-            <p className="text-xs text-slate-400">
-              {sequence.frameCount} frame{sequence.frameCount === 1 ? '' : 's'} ·{' '}
-              {sequence.durationMs} ms · {sequence.dominantHandednessOrder}
+            <p className="text-xs text-slate-400 font-mono tabular-nums">
+              {sequence.category ?? 'ISL_SIGN'} · {sequence.frameCount} frame
+              {sequence.frameCount === 1 ? '' : 's'} · {sequence.durationMs} ms ·{' '}
+              {sequence.dominantHandednessOrder}
             </p>
           </div>
 
@@ -290,7 +291,7 @@ export const SequencePreviewModal: React.FC<SequencePreviewModalProps> = ({
         </div>
 
         {/* Metadata Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-3 space-y-1">
             <span className="text-slate-400 block">Sequence ID · Content Hash</span>
             <span className="font-mono text-slate-200 break-all">
@@ -301,6 +302,13 @@ export const SequencePreviewModal: React.FC<SequencePreviewModalProps> = ({
             <span className="text-slate-400 block">Signer ID · Anonymous Session</span>
             <span className="font-mono text-cyan-200">
               {sequence.signerId} · {sequence.sessionId}
+            </span>
+          </div>
+          <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-3 space-y-1">
+            <span className="text-slate-400 block">30-Frame Model Window</span>
+            <span className="font-mono tabular-nums text-slate-200">
+              {sequence.validFrameCount ?? Math.min(30, sequence.frameCount)}/30 valid ·{' '}
+              {sequence.originalFrameCount ?? sequence.frameCount} raw ({sequence.originalSequenceDuration ?? sequence.durationMs} ms)
             </span>
           </div>
         </div>

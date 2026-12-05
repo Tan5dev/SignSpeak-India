@@ -2,67 +2,87 @@ import type {
   ClassBalanceEntry,
   DatasetConsentState,
   DatasetStatistics,
+  GestureCategory,
   LabelSummary,
   LandmarkSampleRecord,
   LandmarkSequenceRecord,
   VerificationStatus,
 } from '../../types/dataset';
 import {
-  EXPECTED_LANDMARKS_PER_HAND,
-  evaluateSequenceQuality,
-  generateUniqueId,
-  validateStoredSample,
-  validateStoredSequence,
-} from './LandmarkValidator';
-import {
   computeSequenceContentHash,
   normalizeSingleHandLandmarks,
 } from './LandmarkNormalizer';
+import {
+  deriveUnifiedSequenceArrays,
+  evaluateSequenceQuality,
+  EXPECTED_LANDMARKS_PER_HAND,
+  generateUniqueId,
+  hydrateLegacySequenceRecord,
+  isSharedPlaceholderSignerId,
+  validateStoredSample,
+  validateStoredSequence,
+} from './LandmarkValidator';
 
 const DB_NAME = 'signspeak_india_dataset_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const LEGACY_STORE_NAME = 'landmark_samples';
 const SEQUENCE_STORE_NAME = 'landmark_sequences';
-const SESSION_KEY = 'signspeak_anon_session_id';
-const SIGNER_KEY = 'signspeak_signer_id';
+const SESSION_KEY_PREFIX = 'signspeak_anon_session_id';
+const SIGNER_KEY = 'signspeak_contributor_signer_id';
 const CONSENT_KEY = 'signspeak_dataset_consent';
 
-let memorySessionId: string | null = null;
+const memoryCategorySessionIds: Partial<Record<GestureCategory, string>> = {};
+let memorySignerId: string | null = null;
 
-function createSessionId(): string {
+function createSessionId(category: GestureCategory): string {
+  const tag = category === 'HAND_ACTION' ? 'act' : 'isl';
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return `anon-${crypto.randomUUID().slice(0, 8)}`;
+    return `anon-${tag}-${crypto.randomUUID().slice(0, 8)}`;
   }
-  return `anon-${Math.random().toString(36).slice(2, 10)}`;
+  return `anon-${tag}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function getOrCreateAnonymousSessionId(): string {
-  if (memorySessionId) return memorySessionId;
+function createUniqueSignerId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `signer_${crypto.randomUUID().slice(0, 8)}`;
+  }
+  return `signer_${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function categorySessionStorageKey(category: GestureCategory): string {
+  return `${SESSION_KEY_PREFIX}_${category}`;
+}
+
+export function getOrCreateCategorySessionId(category: GestureCategory): string {
+  const cached = memoryCategorySessionIds[category];
+  if (cached) return cached;
+
+  const key = categorySessionStorageKey(category);
   try {
-    const existing =
-      typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SESSION_KEY) : null;
+    const existing = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) : null;
     if (existing && existing.trim()) {
-      memorySessionId = existing;
+      memoryCategorySessionIds[category] = existing;
       return existing;
     }
-    const created = createSessionId();
+    const created = createSessionId(category);
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(SESSION_KEY, created);
+      sessionStorage.setItem(key, created);
     }
-    memorySessionId = created;
+    memoryCategorySessionIds[category] = created;
     return created;
   } catch {
-    memorySessionId = createSessionId();
-    return memorySessionId;
+    const created = createSessionId(category);
+    memoryCategorySessionIds[category] = created;
+    return created;
   }
 }
 
-export function rotateAnonymousSessionId(): string {
-  const next = createSessionId();
-  memorySessionId = next;
+export function rotateCategorySessionId(category: GestureCategory): string {
+  const next = createSessionId(category);
+  memoryCategorySessionIds[category] = next;
   try {
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(SESSION_KEY, next);
+      sessionStorage.setItem(categorySessionStorageKey(category), next);
     }
   } catch {
     // Ignore restricted sessionStorage environments
@@ -70,25 +90,79 @@ export function rotateAnonymousSessionId(): string {
   return next;
 }
 
+export function getOrCreateAnonymousSessionId(): string {
+  return getOrCreateCategorySessionId('ISL_SIGN');
+}
+
+export function rotateAnonymousSessionId(): string {
+  return rotateCategorySessionId('ISL_SIGN');
+}
+
+/**
+ * Generates and persists a stable pseudonymous contributor signer ID unique to this browser
+ * profile (never returning an accidental shared default such as `signer_01`).
+ */
 export function getOrCreateSignerId(): string {
+  if (memorySignerId && !isSharedPlaceholderSignerId(memorySignerId)) {
+    return memorySignerId;
+  }
+
   try {
-    const existing =
+    const fromLocal =
+      typeof localStorage !== 'undefined' ? localStorage.getItem(SIGNER_KEY) : null;
+    if (fromLocal && !isSharedPlaceholderSignerId(fromLocal)) {
+      memorySignerId = fromLocal.trim();
+      return memorySignerId;
+    }
+
+    const fromSession =
       typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(SIGNER_KEY) : null;
-    if (existing && existing.trim()) return existing;
-    return 'signer_01';
+    if (fromSession && !isSharedPlaceholderSignerId(fromSession)) {
+      memorySignerId = fromSession.trim();
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SIGNER_KEY, memorySignerId);
+      }
+      return memorySignerId;
+    }
+
+    const generated = createUniqueSignerId();
+    memorySignerId = generated;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SIGNER_KEY, generated);
+    }
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(SIGNER_KEY, generated);
+    }
+    return generated;
   } catch {
-    return 'signer_01';
+    const generated = createUniqueSignerId();
+    memorySignerId = generated;
+    return generated;
   }
 }
 
 export function saveSignerIdPreference(signerId: string): void {
+  const trimmed = signerId.trim();
+  if (!trimmed || isSharedPlaceholderSignerId(trimmed)) {
+    return;
+  }
+  memorySignerId = trimmed;
   try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SIGNER_KEY, trimmed);
+    }
     if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(SIGNER_KEY, signerId.trim() || 'signer_01');
+      sessionStorage.setItem(SIGNER_KEY, trimmed);
     }
   } catch {
     // Ignore storage error
   }
+}
+
+export function rotateSignerId(): string {
+  const next = createUniqueSignerId();
+  saveSignerIdPreference(next);
+  return next;
 }
 
 export function loadConsentState(): DatasetConsentState {
@@ -146,13 +220,26 @@ function upgradeLegacySampleToSequence(sample: LandmarkSampleRecord): LandmarkSe
       handednessOrder: sample.handednessOrder,
     },
   ];
+  const unified = deriveUnifiedSequenceArrays(frames);
 
   return {
     id: sample.id,
     sequenceId: sample.id,
+    signerId: `legacy_${sample.sessionId.slice(0, 8)}`,
+    sessionId: sample.sessionId,
+    category: 'ISL_SIGN',
     label: sample.label,
     verificationStatus: 'unverified',
     captureMode: 'snapshot',
+    timestamps: unified.timestamps,
+    leftHandLandmarks: unified.leftHandLandmarks,
+    rightHandLandmarks: unified.rightHandLandmarks,
+    handPresenceMasks: unified.handPresenceMasks,
+    handedness: unified.handedness,
+    originalFrameCount: unified.originalFrameCount,
+    originalSequenceDuration: unified.originalSequenceDuration,
+    validFrameCount: unified.validFrameCount,
+    frameValidityMask: unified.frameValidityMask,
     frames,
     frameCount: 1,
     durationMs: 0,
@@ -161,8 +248,6 @@ function upgradeLegacySampleToSequence(sample: LandmarkSampleRecord): LandmarkSe
     startedAt: sample.timestamp,
     endedAt: sample.timestamp,
     isoTimestamp: sample.isoTimestamp,
-    signerId: 'legacy-signer',
-    sessionId: sample.sessionId,
     contentHash: computeSequenceContentHash(sample.label, frames),
     duplicateOfId: null,
     quality: evaluateSequenceQuality(frames, 'snapshot'),
@@ -189,6 +274,8 @@ class DatasetStorageService {
 
       request.onupgradeneeded = () => {
         const db = request.result;
+        const tx = request.transaction;
+
         if (!db.objectStoreNames.contains(LEGACY_STORE_NAME)) {
           const legacyStore = db.createObjectStore(LEGACY_STORE_NAME, { keyPath: 'id' });
           legacyStore.createIndex('by_label', 'label', { unique: false });
@@ -199,10 +286,16 @@ class DatasetStorageService {
         if (!db.objectStoreNames.contains(SEQUENCE_STORE_NAME)) {
           const seqStore = db.createObjectStore(SEQUENCE_STORE_NAME, { keyPath: 'id' });
           seqStore.createIndex('by_label', 'label', { unique: false });
+          seqStore.createIndex('by_category', 'category', { unique: false });
           seqStore.createIndex('by_started_at', 'startedAt', { unique: false });
           seqStore.createIndex('by_signer', 'signerId', { unique: false });
           seqStore.createIndex('by_verification', 'verificationStatus', { unique: false });
           seqStore.createIndex('by_content_hash', 'contentHash', { unique: false });
+        } else if (tx) {
+          const seqStore = tx.objectStore(SEQUENCE_STORE_NAME);
+          if (!seqStore.indexNames.contains('by_category')) {
+            seqStore.createIndex('by_category', 'category', { unique: false });
+          }
         }
       };
 
@@ -225,7 +318,8 @@ class DatasetStorageService {
   }
 
   public async saveSequence(sequence: LandmarkSequenceRecord): Promise<LandmarkSequenceRecord> {
-    if (!validateStoredSequence(sequence)) {
+    const hydrated = hydrateLegacySequenceRecord(sequence);
+    if (!hydrated || !validateStoredSequence(hydrated)) {
       throw new Error('Cannot save invalid or incomplete landmark sequence.');
     }
 
@@ -233,18 +327,17 @@ class DatasetStorageService {
     return new Promise<LandmarkSequenceRecord>((resolve, reject) => {
       const tx = db.transaction(SEQUENCE_STORE_NAME, 'readwrite');
       const store = tx.objectStore(SEQUENCE_STORE_NAME);
-      const req = store.put(sequence);
+      const req = store.put(hydrated);
 
       req.onerror = () => reject(req.error ?? new Error('Failed to write sequence to IndexedDB.'));
-      tx.oncomplete = () => resolve(sequence);
+      tx.oncomplete = () => resolve(hydrated);
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed.'));
     });
   }
 
-  public async getAllSequences(): Promise<LandmarkSequenceRecord[]> {
+  public async getAllSequences(categoryFilter?: GestureCategory): Promise<LandmarkSequenceRecord[]> {
     const db = await this.openDatabase();
 
-    // Read both v2 sequence store and any legacy v1 single-frame samples, upgrading seamlessly
     const sequences = await new Promise<LandmarkSequenceRecord[]>((resolve, reject) => {
       const tx = db.transaction(SEQUENCE_STORE_NAME, 'readonly');
       const store = tx.objectStore(SEQUENCE_STORE_NAME);
@@ -252,7 +345,10 @@ class DatasetStorageService {
 
       req.onsuccess = () => {
         const raw = Array.isArray(req.result) ? req.result : [];
-        resolve(raw.filter(validateStoredSequence));
+        const hydrated = raw
+          .map(hydrateLegacySequenceRecord)
+          .filter((item): item is LandmarkSequenceRecord => item !== null);
+        resolve(hydrated);
       };
       req.onerror = () => reject(req.error ?? new Error('Failed to read sequences from IndexedDB.'));
     });
@@ -274,8 +370,11 @@ class DatasetStorageService {
       }
     }
 
-    sequences.sort((a, b) => b.startedAt - a.startedAt);
-    return sequences;
+    const result = categoryFilter
+      ? sequences.filter((s) => s.category === categoryFilter)
+      : sequences;
+    result.sort((a, b) => b.startedAt - a.startedAt);
+    return result;
   }
 
   public async updateVerificationStatus(
@@ -292,8 +391,8 @@ class DatasetStorageService {
       let updatedRecord: LandmarkSequenceRecord | null = null;
 
       getReq.onsuccess = () => {
-        const current = getReq.result;
-        if (!validateStoredSequence(current)) {
+        const current = hydrateLegacySequenceRecord(getReq.result);
+        if (!current) {
           return;
         }
         updatedRecord = {
@@ -315,7 +414,8 @@ class DatasetStorageService {
   public async updateLabelVerificationStatus(
     label: string,
     status: VerificationStatus,
-    verifiedBy?: string
+    verifiedBy?: string,
+    categoryFilter?: GestureCategory
   ): Promise<number> {
     const db = await this.openDatabase();
     return new Promise<number>((resolve, reject) => {
@@ -328,8 +428,8 @@ class DatasetStorageService {
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (cursor) {
-          const current = cursor.value;
-          if (validateStoredSequence(current)) {
+          const current = hydrateLegacySequenceRecord(cursor.value);
+          if (current && (!categoryFilter || current.category === categoryFilter)) {
             const next: LandmarkSequenceRecord = {
               ...current,
               verificationStatus: status,
@@ -363,7 +463,10 @@ class DatasetStorageService {
     });
   }
 
-  public async deleteSequencesByLabel(label: string): Promise<number> {
+  public async deleteSequencesByLabel(
+    label: string,
+    categoryFilter?: GestureCategory
+  ): Promise<number> {
     const db = await this.openDatabase();
     return new Promise<number>((resolve, reject) => {
       const tx = db.transaction([SEQUENCE_STORE_NAME, LEGACY_STORE_NAME], 'readwrite');
@@ -374,35 +477,60 @@ class DatasetStorageService {
       seqCursor.onsuccess = () => {
         const cursor = seqCursor.result;
         if (cursor) {
-          cursor.delete();
-          deletedCount += 1;
+          const current = hydrateLegacySequenceRecord(cursor.value);
+          if (!categoryFilter || !current || current.category === categoryFilter) {
+            cursor.delete();
+            deletedCount += 1;
+          }
           cursor.continue();
         }
       };
 
-      const legIndex = tx.objectStore(LEGACY_STORE_NAME).index('by_label');
-      const legCursor = legIndex.openCursor(IDBKeyRange.only(label));
-      legCursor.onsuccess = () => {
-        const cursor = legCursor.result;
-        if (cursor) {
-          cursor.delete();
-          cursor.continue();
-        }
-      };
+      if (!categoryFilter || categoryFilter === 'ISL_SIGN') {
+        const legIndex = tx.objectStore(LEGACY_STORE_NAME).index('by_label');
+        const legCursor = legIndex.openCursor(IDBKeyRange.only(label));
+        legCursor.onsuccess = () => {
+          const cursor = legCursor.result;
+          if (cursor) {
+            cursor.delete();
+            cursor.continue();
+          }
+        };
+      }
 
       tx.oncomplete = () => resolve(deletedCount);
       tx.onerror = () => reject(tx.error ?? new Error('Failed to delete label sequences.'));
     });
   }
 
-  public async clearAllSequences(): Promise<void> {
+  public async clearAllSequences(categoryFilter?: GestureCategory): Promise<void> {
     const db = await this.openDatabase();
+    if (!categoryFilter) {
+      return new Promise<void>((resolve, reject) => {
+        const tx = db.transaction([SEQUENCE_STORE_NAME, LEGACY_STORE_NAME], 'readwrite');
+        tx.objectStore(SEQUENCE_STORE_NAME).clear();
+        tx.objectStore(LEGACY_STORE_NAME).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to clear IndexedDB dataset.'));
+      });
+    }
+
     return new Promise<void>((resolve, reject) => {
-      const tx = db.transaction([SEQUENCE_STORE_NAME, LEGACY_STORE_NAME], 'readwrite');
-      tx.objectStore(SEQUENCE_STORE_NAME).clear();
-      tx.objectStore(LEGACY_STORE_NAME).clear();
+      const tx = db.transaction(SEQUENCE_STORE_NAME, 'readwrite');
+      const cursorReq = tx.objectStore(SEQUENCE_STORE_NAME).openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (cursor) {
+          const current = hydrateLegacySequenceRecord(cursor.value);
+          if (current && current.category === categoryFilter) {
+            cursor.delete();
+          }
+          cursor.continue();
+        }
+      };
+      cursorReq.onerror = () => reject(cursorReq.error ?? new Error('Failed to clear category records.'));
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear IndexedDB dataset.'));
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to clear category records.'));
     });
   }
 
@@ -451,17 +579,26 @@ class DatasetStorageService {
   }
 }
 
-export function computeLabelSummaries(sequences: LandmarkSequenceRecord[]): LabelSummary[] {
+export function computeLabelSummaries(
+  sequences: LandmarkSequenceRecord[],
+  categoryFilter?: GestureCategory
+): LabelSummary[] {
+  const scoped = categoryFilter
+    ? sequences.filter((s) => (s.category ?? 'ISL_SIGN') === categoryFilter)
+    : sequences;
   const map = new Map<string, LabelSummary>();
 
-  for (const seq of sequences) {
-    const existing = map.get(seq.label);
+  for (const seq of scoped) {
+    const cat: GestureCategory = seq.category ?? 'ISL_SIGN';
+    const key = categoryFilter ? seq.label : `${cat}::${seq.label}`;
+    const existing = map.get(key);
     const isOne = seq.handCountMode === 'one-hand' ? 1 : 0;
     const isTwo = seq.handCountMode === 'two-hand' || seq.handCountMode === 'mixed' ? 1 : 0;
 
     if (!existing) {
-      map.set(seq.label, {
+      map.set(key, {
         label: seq.label,
+        category: cat,
         totalCount: 1,
         totalFrames: seq.frameCount,
         verifiedCount: seq.verificationStatus === 'verified' ? 1 : 0,
@@ -487,29 +624,36 @@ export function computeLabelSummaries(sequences: LandmarkSequenceRecord[]): Labe
 }
 
 export function computeDatasetStatistics(
-  sequences: LandmarkSequenceRecord[]
+  sequences: LandmarkSequenceRecord[],
+  categoryFilter?: GestureCategory
 ): DatasetStatistics {
-  const summaries = computeLabelSummaries(sequences);
-  const totalSequences = sequences.length;
-  const totalFrames = sequences.reduce((sum, s) => sum + s.frameCount, 0);
+  const scoped = categoryFilter
+    ? sequences.filter((s) => (s.category ?? 'ISL_SIGN') === categoryFilter)
+    : sequences;
 
-  const uniqueSigners = new Set(sequences.map((s) => s.signerId)).size;
-  const uniqueSessions = new Set(sequences.map((s) => s.sessionId)).size;
+  const summaries = computeLabelSummaries(scoped, categoryFilter);
+  const totalSequences = scoped.length;
+  const totalFrames = scoped.reduce((sum, s) => sum + s.frameCount, 0);
+  const islSignSequences = scoped.filter((s) => (s.category ?? 'ISL_SIGN') === 'ISL_SIGN').length;
+  const handActionSequences = scoped.filter((s) => s.category === 'HAND_ACTION').length;
 
-  const verifiedSequences = sequences.filter((s) => s.verificationStatus === 'verified').length;
-  const needsReviewSequences = sequences.filter(
+  const uniqueSigners = new Set(scoped.map((s) => s.signerId)).size;
+  const uniqueSessions = new Set(scoped.map((s) => s.sessionId)).size;
+
+  const verifiedSequences = scoped.filter((s) => s.verificationStatus === 'verified').length;
+  const needsReviewSequences = scoped.filter(
     (s) => s.verificationStatus === 'needs_review'
   ).length;
-  const unverifiedSequences = sequences.filter((s) => s.verificationStatus === 'unverified').length;
+  const unverifiedSequences = scoped.filter((s) => s.verificationStatus === 'unverified').length;
 
-  const oneHandSequences = sequences.filter((s) => s.handCountMode === 'one-hand').length;
-  const twoHandSequences = sequences.filter((s) => s.handCountMode === 'two-hand').length;
-  const mixedHandSequences = sequences.filter((s) => s.handCountMode === 'mixed').length;
+  const oneHandSequences = scoped.filter((s) => s.handCountMode === 'one-hand').length;
+  const twoHandSequences = scoped.filter((s) => s.handCountMode === 'two-hand').length;
+  const mixedHandSequences = scoped.filter((s) => s.handCountMode === 'mixed').length;
 
-  const duplicateSequences = sequences.filter((s) => Boolean(s.duplicateOfId)).length;
-  const highQualityCount = sequences.filter((s) => s.quality.grade === 'high').length;
-  const mediumQualityCount = sequences.filter((s) => s.quality.grade === 'medium').length;
-  const lowQualityCount = sequences.filter((s) => s.quality.grade === 'low').length;
+  const duplicateSequences = scoped.filter((s) => Boolean(s.duplicateOfId)).length;
+  const highQualityCount = scoped.filter((s) => s.quality.grade === 'high').length;
+  const mediumQualityCount = scoped.filter((s) => s.quality.grade === 'medium').length;
+  const lowQualityCount = scoped.filter((s) => s.quality.grade === 'low').length;
 
   const counts = summaries.map((s) => s.totalCount);
   const maxCount = counts.length > 0 ? Math.max(...counts) : 0;
@@ -532,6 +676,7 @@ export function computeDatasetStatistics(
     }
     return {
       label: s.label,
+      category: s.category,
       sequenceCount: s.totalCount,
       verifiedCount: s.verifiedCount,
       sharePercent,
@@ -542,6 +687,8 @@ export function computeDatasetStatistics(
   return {
     totalSequences,
     totalFrames,
+    islSignSequences,
+    handActionSequences,
     verifiedSequences,
     needsReviewSequences,
     unverifiedSequences,
@@ -596,15 +743,19 @@ function maybeAnonymizeSequence(
 
 export function exportSequencesAsJson(
   sequences: LandmarkSequenceRecord[],
-  options: { labelFilter?: string; anonymize?: boolean } = {}
+  options: { labelFilter?: string; categoryFilter?: GestureCategory; anonymize?: boolean } = {}
 ): void {
-  const { labelFilter, anonymize = false } = options;
-  const prepared = sequences.map((seq) => maybeAnonymizeSequence(seq, anonymize));
+  const { labelFilter, categoryFilter, anonymize = false } = options;
+  const scoped = categoryFilter
+    ? sequences.filter((s) => (s.category ?? 'ISL_SIGN') === categoryFilter)
+    : sequences;
+  const prepared = scoped.map((seq) => maybeAnonymizeSequence(seq, anonymize));
   const stats = computeDatasetStatistics(prepared);
 
   const payload = {
-    schema: 'signspeak-isl-sequence-dataset-v2',
+    schema: 'signspeak-isl-sequence-dataset-v3',
     exportedAt: new Date().toISOString(),
+    categoryFilter: categoryFilter ?? 'ALL',
     anonymized: anonymize,
     verificationNotice:
       'User-recorded landmark sequences with editable working labels. Verification status reflects contributor/researcher review and does not imply official ISL certification unless audited by an ISL linguist.',
@@ -612,12 +763,13 @@ export function exportSequencesAsJson(
     sequences: prepared,
   };
 
-  const suffix = labelFilter ? sanitizeFilenameSegment(labelFilter) : 'all_labels';
+  const catSeg = categoryFilter ? sanitizeFilenameSegment(categoryFilter) : 'all_categories';
+  const lblSeg = labelFilter ? sanitizeFilenameSegment(labelFilter) : 'all_labels';
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: 'application/json;charset=utf-8',
   });
-  triggerFileDownload(blob, `signspeak_isl_sequences_${suffix}_${stamp}.json`);
+  triggerFileDownload(blob, `signspeak_${catSeg}_${lblSeg}_${stamp}.json`);
 }
 
 function escapeCsvField(value: string | number): string {
@@ -630,15 +782,22 @@ function escapeCsvField(value: string | number): string {
 
 export function exportSequencesAsCsv(
   sequences: LandmarkSequenceRecord[],
-  options: { labelFilter?: string; anonymize?: boolean } = {}
+  options: { labelFilter?: string; categoryFilter?: GestureCategory; anonymize?: boolean } = {}
 ): void {
-  const { labelFilter, anonymize = false } = options;
-  const prepared = sequences.map((seq) => maybeAnonymizeSequence(seq, anonymize));
+  const { labelFilter, categoryFilter, anonymize = false } = options;
+  const scoped = categoryFilter
+    ? sequences.filter((s) => (s.category ?? 'ISL_SIGN') === categoryFilter)
+    : sequences;
+  const prepared = scoped.map((seq) => maybeAnonymizeSequence(seq, anonymize));
 
   const headers: string[] = [
     'sequence_id',
+    'category',
     'frame_index',
     'frame_count',
+    'original_frame_count',
+    'original_sequence_duration_ms',
+    'valid_frame_count',
     'label',
     'verification_status',
     'capture_mode',
@@ -648,6 +807,8 @@ export function exportSequencesAsCsv(
     'relative_time_ms',
     'hand_count',
     'handedness_order',
+    'left_hand_present',
+    'right_hand_present',
     'quality_grade',
     'content_hash',
   ];
@@ -670,11 +831,20 @@ export function exportSequencesAsCsv(
   const rows: string[] = [headers.join(',')];
 
   for (const seq of prepared) {
-    for (const frame of seq.frames) {
+    for (let fIdx = 0; fIdx < seq.frames.length; fIdx += 1) {
+      const frame = seq.frames[fIdx];
+      const presence = seq.handPresenceMasks?.[fIdx] ?? [
+        seq.leftHandLandmarks?.[fIdx] ? 1 : 0,
+        seq.rightHandLandmarks?.[fIdx] ? 1 : 0,
+      ];
       const row: Array<string | number> = [
         seq.sequenceId,
+        seq.category ?? 'ISL_SIGN',
         frame.frameIndex,
         seq.frameCount,
+        seq.originalFrameCount ?? seq.frameCount,
+        seq.originalSequenceDuration ?? seq.durationMs,
+        seq.validFrameCount ?? Math.min(30, seq.frameCount),
         seq.label,
         seq.verificationStatus,
         seq.captureMode,
@@ -684,6 +854,8 @@ export function exportSequencesAsCsv(
         frame.relativeTimeMs,
         frame.handCount,
         frame.handednessOrder,
+        presence[0],
+        presence[1],
         seq.quality.grade,
         seq.contentHash,
       ];
@@ -712,10 +884,11 @@ export function exportSequencesAsCsv(
     }
   }
 
-  const suffix = labelFilter ? sanitizeFilenameSegment(labelFilter) : 'all_labels';
+  const catSeg = categoryFilter ? sanitizeFilenameSegment(categoryFilter) : 'all_categories';
+  const lblSeg = labelFilter ? sanitizeFilenameSegment(labelFilter) : 'all_labels';
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
   const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
-  triggerFileDownload(blob, `signspeak_isl_sequences_${suffix}_${stamp}.csv`);
+  triggerFileDownload(blob, `signspeak_${catSeg}_${lblSeg}_${stamp}.csv`);
 }
 
 // Keep legacy export aliases for any callers

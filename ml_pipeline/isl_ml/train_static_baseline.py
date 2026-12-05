@@ -63,18 +63,20 @@ def main() -> None:
     parser.add_argument("--verified-only", action="store_true", help="Train strictly on verified sequences.")
     parser.add_argument("--oversample", action="store_true", help="Balance training fold via oversampling.")
     parser.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN)
+    parser.add_argument("--category", choices=["ALL", "ISL_SIGN", "HAND_ACTION"], default="ISL_SIGN")
     args = parser.parse_args()
 
     dataset = load_dataset(
         args.dataset,
         max_seq_len=args.max_seq_len,
         verified_only=args.verified_only,
+        category=args.category,
     )
     splits = split_dataset_signer_aware(dataset)
 
-    X_train_static = build_static_features(splits.X_train, mode="mean_active")
-    X_val_static = build_static_features(splits.X_val, mode="mean_active")
-    X_test_static = build_static_features(splits.X_test, mode="mean_active")
+    X_train_static = build_static_features(splits.X_train, splits.mask_train, mode="mean_active")
+    X_val_static = build_static_features(splits.X_val, splits.mask_val, mode="mean_active")
+    X_test_static = build_static_features(splits.X_test, splits.mask_test, mode="mean_active")
 
     y_train = splits.y_train
     if args.oversample:
@@ -94,6 +96,7 @@ def main() -> None:
         {
             "pipeline": pipeline,
             "labels": dataset.label_names,
+            "category": args.category,
             "feature_dim": DUAL_HAND_FEATURE_DIM,
             "model_version": args.version,
             "algo": args.algo,
@@ -103,6 +106,7 @@ def main() -> None:
 
     manifest = {
         "modelVersion": args.version,
+        "category": args.category,
         "modelType": f"sklearn_{args.algo}",
         "trainedAt": datetime.now(timezone.utc).isoformat(),
         "datasetPath": str(args.dataset),
@@ -117,6 +121,11 @@ def main() -> None:
         },
         "signerIndependent": splits.signer_independent,
         "splitNote": splits.split_note,
+        "calibration": {
+            "method": "uncalibrated",
+            "temperature": 1.0,
+            "calibratedAtEvaluation": False,
+        },
         "validationMetrics": {
             "accuracy": float(round(accuracy_score(splits.y_val, val_preds), 4)),
             "macroF1": float(round(f1_score(splits.y_val, val_preds, average="macro", zero_division=0), 4)),
@@ -134,6 +143,7 @@ def main() -> None:
         version_dir / "test_split.npz",
         X_test=splits.X_test,
         y_test=splits.y_test,
+        mask_test=splits.mask_test,
     )
     print(f"Saved static baseline to {model_path}")
     print(json.dumps(manifest["testMetrics"], indent=2))

@@ -23,11 +23,12 @@ import {
 } from '../services/firebase/FirebaseSyncService';
 import { islRecognitionEngine } from '../services/recognition/ISLGestureRecognizer';
 import { TfjsISLModel } from '../services/recognition/TfjsISLModel';
-import type { LandmarkSequenceRecord } from '../types/dataset';
+import type { GestureCategory, LandmarkSequenceRecord } from '../types/dataset';
 
 interface EvaluationReportData {
   schema: string;
   evaluatedAt: string;
+  category?: string;
   modelVersion: string;
   architecture: string;
   mode: string;
@@ -58,6 +59,7 @@ interface EvaluationReportData {
 
 export const ResearchDashboardPage: React.FC = () => {
   const [sequences, setSequences] = useState<LandmarkSequenceRecord[]>([]);
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | GestureCategory>('ALL');
   const [loadingLocal, setLoadingLocal] = useState<boolean>(true);
   const [cloudStats, setCloudStats] = useState<ContributorStatsRecord[]>([]);
   const [isSignedIn, setIsSignedIn] = useState<boolean>(false);
@@ -97,15 +99,30 @@ export const ResearchDashboardPage: React.FC = () => {
     return () => unsub();
   }, []);
 
-  const stats = useMemo(() => computeDatasetStatistics(sequences), [sequences]);
-  const labelSummaries = useMemo(() => computeLabelSummaries(sequences), [sequences]);
+  const activeCategoryArg = categoryFilter === 'ALL' ? undefined : categoryFilter;
+  const scopedSequences = useMemo(
+    () =>
+      activeCategoryArg
+        ? sequences.filter((s) => (s.category ?? 'ISL_SIGN') === activeCategoryArg)
+        : sequences,
+    [sequences, activeCategoryArg]
+  );
+
+  const stats = useMemo(
+    () => computeDatasetStatistics(sequences, activeCategoryArg),
+    [sequences, activeCategoryArg]
+  );
+  const labelSummaries = useMemo(
+    () => computeLabelSummaries(sequences, activeCategoryArg),
+    [sequences, activeCategoryArg]
+  );
 
   const localSignerBreakdown = useMemo(() => {
     const map = new Map<
       string,
       { signerId: string; total: number; verified: number; frames: number }
     >();
-    for (const seq of sequences) {
+    for (const seq of scopedSequences) {
       const curr = map.get(seq.signerId) ?? {
         signerId: seq.signerId,
         total: 0,
@@ -118,8 +135,12 @@ export const ResearchDashboardPage: React.FC = () => {
       map.set(seq.signerId, curr);
     }
     return Array.from(map.values()).sort((a, b) => b.total - a.total);
-  }, [sequences]);
+  }, [scopedSequences]);
 
+  const islModel = islRecognitionEngine.getActiveModel('ISL_SIGN');
+  const actionModel = islRecognitionEngine.getActiveModel('HAND_ACTION');
+  const islReadiness = islRecognitionEngine.getSlotReadiness('ISL_SIGN');
+  const actionReadiness = islRecognitionEngine.getSlotReadiness('HAND_ACTION');
   const activeModel = islRecognitionEngine.getActiveModel();
   const modelMeta = islRecognitionEngine.getModelMetadata();
   const modelConnected = islRecognitionEngine.hasConnectedModel();
@@ -183,10 +204,31 @@ export const ResearchDashboardPage: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div
+            role="group"
+            aria-label="Filter research dashboard by category"
+            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#050C1B] border border-slate-800"
+          >
+            {(['ALL', 'ISL_SIGN', 'HAND_ACTION'] as const).map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoryFilter(cat)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  categoryFilter === cat
+                    ? 'bg-cyan-400 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:text-slate-100'
+                }`}
+              >
+                {cat === 'ALL' ? 'All Categories' : cat === 'ISL_SIGN' ? 'ISL_SIGN' : 'HAND_ACTION'}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
             onClick={() => void refreshData(isSignedIn)}
-            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-cyan-400/25 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-cyan-400/25 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>Refresh Metrics</span>
@@ -202,7 +244,7 @@ export const ResearchDashboardPage: React.FC = () => {
           <button
             type="button"
             onClick={() => reportInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-400 text-slate-950 hover:bg-cyan-300 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-400 text-slate-950 hover:bg-cyan-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
             <span>Load evaluation_report.json</span>
@@ -231,7 +273,7 @@ export const ResearchDashboardPage: React.FC = () => {
             {loadingLocal ? '...' : stats.totalSequences}
           </p>
           <p className="text-[11px] text-slate-400 font-mono tabular-nums">
-            {stats.totalFrames} frames · {stats.uniqueLabels} signs
+            ISL: {stats.islSignSequences} · Action: {stats.handActionSequences} · {stats.uniqueLabels} classes
           </p>
         </div>
 
@@ -250,7 +292,7 @@ export const ResearchDashboardPage: React.FC = () => {
 
         <div className="glass-panel rounded-2xl p-4 space-y-1">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Active Model Version</span>
+            <span>Dual Model Slots</span>
             <Cpu className="w-4 h-4 text-cyan-300" />
           </div>
           <p
@@ -258,14 +300,13 @@ export const ResearchDashboardPage: React.FC = () => {
               modelConnected ? 'text-cyan-200' : 'text-amber-300'
             }`}
           >
-            {modelConnected ? `v${modelMeta.version}` : 'Not Connected'}
-          </p>
-          <p className="text-[11px] text-slate-400 truncate">
             {modelConnected
-              ? `${modelMeta.supportedLabels.length} classes (${
-                  modelMeta.requiresSequence ? 'Temporal' : 'Static'
-                })`
-              : 'Load TF.js bundle in Live Translator'}
+              ? `v${modelMeta.version} (${islRecognitionEngine.getMode()})`
+              : islReadiness}
+          </p>
+          <p className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
+            ISL: {islReadiness === 'READY' ? `v${islModel.metadata.version}` : islReadiness} · Act:{' '}
+            {actionReadiness === 'READY' ? `v${actionModel.metadata.version}` : actionReadiness}
           </p>
         </div>
 
@@ -317,9 +358,14 @@ export const ResearchDashboardPage: React.FC = () => {
           ) : (
             <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
               {stats.classBalance.map((item) => (
-                <div key={item.label} className="space-y-1">
+                <div key={`${item.category}::${item.label}`} className="space-y-1">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-slate-200">{item.label}</span>
+                    <span className="font-medium text-slate-200">
+                      {item.label}{' '}
+                      {categoryFilter === 'ALL' && (
+                        <span className="text-slate-400 font-mono">· {item.category}</span>
+                      )}
+                    </span>
                     <span className="font-mono tabular-nums text-slate-300">
                       {item.sequenceCount} seq · {item.verifiedCount} verified ({item.sharePercent}%)
                     </span>

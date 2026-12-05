@@ -102,6 +102,7 @@ def main() -> None:
     data = np.load(test_path)
     X_test = data["X_test"]
     y_test = data["y_test"]
+    mask_test = data["mask_test"] if "mask_test" in data else None
 
     keras_best = version_dir / "checkpoints" / "best_model.keras"
     keras_final = version_dir / "keras_model.keras"
@@ -129,7 +130,7 @@ def main() -> None:
         labels = bundle["labels"]
         with (version_dir / "training_manifest.json").open("r", encoding="utf-8") as f:
             meta = json.load(f)
-        X_eval = build_static_features(X_test) if X_test.ndim == 3 else X_test
+        X_eval = build_static_features(X_test, mask_test) if X_test.ndim == 3 else X_test
         y_pred = pipeline.predict(X_eval)
         latency = benchmark_latency_ms(pipeline.predict, X_eval)
         architecture = meta["modelType"]

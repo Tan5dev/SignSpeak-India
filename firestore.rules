@@ -32,15 +32,31 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    // Server-managed admin role documents only (no hardcoded admin emails)
     function isAdmin() {
-      return isVerifiedUser() && (
-        request.auth.token.email == 'dell23050802@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid));
     }
 
     function isNum(val) {
       return val is int || val is float;
+    }
+
+    function isValidSignerIdentifier(signerId) {
+      return signerId is string
+        && signerId.size() >= 1
+        && signerId.size() <= 48
+        && !(signerId in [
+          'signer_01',
+          'default',
+          'unknown',
+          'test',
+          'legacy-signer',
+          'anon',
+          'anonymous',
+          'user',
+          'guest'
+        ]);
     }
 
     // 3. Entity Validation Blueprints
@@ -72,12 +88,44 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
-    function isValidFirstFrameShape(frames) {
-      return frames is list
-        && frames.size() >= 1
-        && frames.size() <= 64
-        && frames[0] is map
-        && frames[0].keys().hasAll([
+    function isValidHandEntry(hand) {
+      return hand is map
+        && hand.keys().hasAll([
+          'slotIndex',
+          'handedness',
+          'detectionScore',
+          'visibilityScore',
+          'landmarks'
+        ])
+        && hand.keys().hasOnly([
+          'slotIndex',
+          'handedness',
+          'detectionScore',
+          'visibilityScore',
+          'landmarks'
+        ])
+        && hand.slotIndex is int
+        && (hand.slotIndex == 0 || hand.slotIndex == 1)
+        && hand.handedness in ['Left', 'Right', 'Unknown']
+        && isNum(hand.detectionScore)
+        && isNum(hand.visibilityScore)
+        && hand.landmarks is list
+        && hand.landmarks.size() == 21
+        && hand.landmarks[0] is map
+        && hand.landmarks[0].keys().hasAll(['x', 'y', 'z'])
+        && isNum(hand.landmarks[0].x)
+        && isNum(hand.landmarks[0].y)
+        && isNum(hand.landmarks[0].z)
+        && hand.landmarks[20] is map
+        && hand.landmarks[20].keys().hasAll(['x', 'y', 'z'])
+        && isNum(hand.landmarks[20].x)
+        && isNum(hand.landmarks[20].y)
+        && isNum(hand.landmarks[20].z);
+    }
+
+    function isValidFrameEntry(frame) {
+      return frame is map
+        && frame.keys().hasAll([
           'frameIndex',
           'timestamp',
           'relativeTimeMs',
@@ -85,27 +133,36 @@ service cloud.firestore {
           'handednessOrder',
           'hands'
         ])
-        && frames[0].frameIndex is int
-        && isNum(frames[0].timestamp)
-        && isNum(frames[0].relativeTimeMs)
-        && frames[0].handCount is int
-        && (frames[0].handCount == 1 || frames[0].handCount == 2)
-        && frames[0].handednessOrder is string
-        && frames[0].handednessOrder.size() >= 1
-        && frames[0].handednessOrder.size() <= 32
-        && frames[0].hands is list
-        && frames[0].hands.size() >= 1
-        && frames[0].hands.size() <= 2
-        && frames[0].hands[0] is map
-        && frames[0].hands[0].keys().hasAll([
-          'slotIndex',
-          'handedness',
-          'detectionScore',
-          'visibilityScore',
-          'landmarks'
+        && frame.keys().hasOnly([
+          'frameIndex',
+          'timestamp',
+          'relativeTimeMs',
+          'handCount',
+          'handednessOrder',
+          'hands'
         ])
-        && frames[0].hands[0].landmarks is list
-        && frames[0].hands[0].landmarks.size() == 21;
+        && frame.frameIndex is int
+        && isNum(frame.timestamp)
+        && isNum(frame.relativeTimeMs)
+        && frame.handCount is int
+        && (frame.handCount == 1 || frame.handCount == 2)
+        && frame.handednessOrder is string
+        && frame.handednessOrder.size() >= 1
+        && frame.handednessOrder.size() <= 32
+        && frame.hands is list
+        && frame.hands.size() >= 1
+        && frame.hands.size() <= 2
+        && isValidHandEntry(frame.hands[0])
+        && (frame.hands.size() == 1 || isValidHandEntry(frame.hands[1]));
+    }
+
+    function isValidFramesPayload(frames) {
+      return frames is list
+        && frames.size() >= 1
+        && frames.size() <= 64
+        && isValidFrameEntry(frames[0])
+        && isValidFrameEntry(frames[frames.size() - 1])
+        && (frames.size() < 3 || isValidFrameEntry(frames[(frames.size() - 1) / 2]));
     }
 
     function isValidSequenceDoc(data, sequenceId) {
@@ -139,6 +196,7 @@ service cloud.firestore {
         'ownerUid',
         'signerId',
         'sessionId',
+        'category',
         'label',
         'verificationStatus',
         'captureMode',
@@ -167,6 +225,7 @@ service cloud.firestore {
       && isValidId(data.ownerUid)
       && data.signerId is string && data.signerId.size() >= 1 && data.signerId.size() <= 48
       && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 64
+      && (!('category' in data) || data.category in ['ISL_SIGN', 'HAND_ACTION'])
       && data.label is string && data.label.size() >= 1 && data.label.size() <= 80
       && data.verificationStatus in ['unverified', 'needs_review', 'verified']
       && data.captureMode in ['sequence', 'snapshot']
@@ -189,7 +248,7 @@ service cloud.firestore {
       && isNum(data.qualityCompleteness) && data.qualityCompleteness >= 0 && data.qualityCompleteness <= 1
       && isNum(data.qualityVisibility) && data.qualityVisibility >= 0 && data.qualityVisibility <= 1
       && isNum(data.qualityStability) && data.qualityStability >= 0 && data.qualityStability <= 1
-      && isValidFirstFrameShape(data.frames)
+      && isValidFramesPayload(data.frames)
       && data.frameCount == data.frames.size()
       && (!('verifiedBy' in data) || data.verifiedBy == null || (data.verifiedBy is string && data.verifiedBy.size() <= 64))
       && (!('verifiedAt' in data) || data.verifiedAt == null || isNum(data.verifiedAt))
@@ -268,12 +327,14 @@ service cloud.firestore {
         && profileId == 'info'
         && isOwner(uid)
         && isValidPrivateProfile(incoming(), uid)
+        && isValidSignerIdentifier(incoming().preferredSignerId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedUser()
         && isValidId(uid)
         && profileId == 'info'
         && isValidPrivateProfile(incoming(), uid)
+        && isValidSignerIdentifier(incoming().preferredSignerId)
         && (
           isAdmin() || (
             isOwner(uid)
@@ -308,6 +369,9 @@ service cloud.firestore {
         && isValidId(sequenceId)
         && isValidSequenceDoc(incoming(), sequenceId)
         && incoming().ownerUid == request.auth.uid
+        && ('category' in incoming())
+        && incoming().category in ['ISL_SIGN', 'HAND_ACTION']
+        && isValidSignerIdentifier(incoming().signerId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && existsAfter(/databases/$(database)/documents/sequenceHashes/$(request.auth.uid + '_' + incoming().contentHash));
@@ -330,6 +394,15 @@ service cloud.firestore {
                 'updatedAt'
               ]) ||
               incoming().diff(existing()).affectedKeys().hasOnly([
+                'label',
+                'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'category',
+                'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'category',
                 'label',
                 'updatedAt'
               ]) ||
@@ -379,11 +452,13 @@ service cloud.firestore {
         && isValidId(uid)
         && isOwner(uid)
         && isValidContributorStat(incoming(), uid)
+        && isValidSignerIdentifier(incoming().signerAlias)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isVerifiedUser()
         && isValidId(uid)
         && isValidContributorStat(incoming(), uid)
+        && isValidSignerIdentifier(incoming().signerAlias)
         && (
           isAdmin() || (
             isOwner(uid)

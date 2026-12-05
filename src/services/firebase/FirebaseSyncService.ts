@@ -19,14 +19,18 @@ import {
 } from 'firebase/firestore';
 import type {
   DatasetHandSample,
+  GestureCategory,
   LandmarkSequenceRecord,
   SequenceFrameRecord,
 } from '../../types/dataset';
 import { datasetStorageService } from '../dataset/DatasetStorageService';
 import {
+  evaluateSequenceQuality,
+  EXPECTED_LANDMARKS_PER_HAND,
+  hydrateLegacySequenceRecord,
+  isSharedPlaceholderSignerId,
   MAX_LABEL_LENGTH,
   MAX_SIGNER_ID_LENGTH,
-  evaluateSequenceQuality,
 } from '../dataset/LandmarkValidator';
 import {
   auth,
@@ -46,6 +50,17 @@ export interface ContributorStatsRecord {
   isPublicResearchStat: boolean;
 }
 
+export interface SyncProgressUpdate {
+  processed: number;
+  total: number;
+  uploaded: number;
+  updated: number;
+  skippedDuplicates: number;
+  failed: number;
+  currentSequenceId?: string;
+  currentLabel?: string;
+}
+
 export interface SyncBatchSummary {
   uploaded: number;
   updated: number;
@@ -62,6 +77,10 @@ function sanitizeShortString(value: string, maxLen: number, fallback: string): s
 function sanitizeSafeId(value: string): string {
   const cleaned = value.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
   return cleaned || `seq_${Date.now().toString(36)}`;
+}
+
+function normalizeCategoryForCloud(category: unknown): GestureCategory {
+  return category === 'HAND_ACTION' ? 'HAND_ACTION' : 'ISL_SIGN';
 }
 
 function downsampleFramesForCloud(frames: SequenceFrameRecord[]): SequenceFrameRecord[] {
@@ -83,24 +102,34 @@ function downsampleFramesForCloud(frames: SequenceFrameRecord[]): SequenceFrameR
 
 function compactFramesForFirestore(frames: SequenceFrameRecord[]) {
   const bounded = downsampleFramesForCloud(frames);
-  return bounded.map((frame, idx) => ({
-    frameIndex: idx,
-    timestamp: frame.timestamp,
-    relativeTimeMs: frame.relativeTimeMs,
-    handCount: frame.handCount,
-    handednessOrder: sanitizeShortString(frame.handednessOrder, 32, 'Unknown'),
-    hands: frame.hands.slice(0, 2).map((hand: DatasetHandSample) => ({
-      slotIndex: hand.slotIndex,
-      handedness: hand.handedness,
-      detectionScore: hand.detectionScore,
-      visibilityScore: hand.visibilityScore,
-      landmarks: hand.landmarks.slice(0, 21).map((pt) => ({
-        x: Number(pt.x.toFixed(5)),
-        y: Number(pt.y.toFixed(5)),
-        z: Number(pt.z.toFixed(5)),
-      })),
-    })),
-  }));
+  return bounded.map((frame, idx) => {
+    if (!Array.isArray(frame.hands) || frame.hands.length === 0 || frame.hands.length > 2) {
+      throw new Error(`Frame #${idx + 1} has invalid hands array for cloud sync.`);
+    }
+    return {
+      frameIndex: idx,
+      timestamp: frame.timestamp,
+      relativeTimeMs: frame.relativeTimeMs,
+      handCount: frame.handCount,
+      handednessOrder: sanitizeShortString(frame.handednessOrder, 32, 'Unknown'),
+      hands: frame.hands.slice(0, 2).map((hand: DatasetHandSample) => {
+        if (!Array.isArray(hand.landmarks) || hand.landmarks.length !== EXPECTED_LANDMARKS_PER_HAND) {
+          throw new Error(`Frame #${idx + 1} does not contain ${EXPECTED_LANDMARKS_PER_HAND} valid landmarks.`);
+        }
+        return {
+          slotIndex: hand.slotIndex,
+          handedness: hand.handedness,
+          detectionScore: hand.detectionScore,
+          visibilityScore: hand.visibilityScore,
+          landmarks: hand.landmarks.map((pt) => ({
+            x: Number(pt.x.toFixed(5)),
+            y: Number(pt.y.toFixed(5)),
+            z: Number(pt.z.toFixed(5)),
+          })),
+        };
+      }),
+    };
+  });
 }
 
 export function subscribeToAuthState(callback: (user: User | null) => void): () => void {
@@ -123,10 +152,18 @@ export async function syncPrivateContributorProfile(options: {
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
+  if (!options.consentAccepted || options.consentTimestamp === null) {
+    throw new Error('Explicit landmark consent is required before syncing contributor profile.');
+  }
+  if (isSharedPlaceholderSignerId(options.preferredSignerId)) {
+    throw new Error(
+      `Signer ID "${options.preferredSignerId}" is a shared placeholder. Enter a unique pseudonymous signer ID before syncing.`
+    );
+  }
 
   const profilePath = `contributors/${user.uid}/private/info`;
   const profileRef = doc(db, 'contributors', user.uid, 'private', 'info');
-  const safeSigner = sanitizeShortString(options.preferredSignerId, MAX_SIGNER_ID_LENGTH, 'signer_01');
+  const safeSigner = options.preferredSignerId.trim().slice(0, MAX_SIGNER_ID_LENGTH);
 
   try {
     const existingSnap = await getDoc(profileRef);
@@ -134,8 +171,8 @@ export async function syncPrivateContributorProfile(options: {
       await updateDoc(profileRef, {
         ...(user.email ? { email: user.email.slice(0, 200) } : {}),
         preferredSignerId: safeSigner,
-        consentAccepted: Boolean(options.consentAccepted),
-        consentTimestamp: options.consentTimestamp ?? null,
+        consentAccepted: true,
+        consentTimestamp: options.consentTimestamp,
         updatedAt: serverTimestamp(),
       });
     } else {
@@ -143,8 +180,8 @@ export async function syncPrivateContributorProfile(options: {
         uid: user.uid,
         ...(user.email ? { email: user.email.slice(0, 200) } : {}),
         preferredSignerId: safeSigner,
-        consentAccepted: Boolean(options.consentAccepted),
-        consentTimestamp: options.consentTimestamp ?? null,
+        consentAccepted: true,
+        consentTimestamp: options.consentTimestamp,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -161,6 +198,7 @@ export async function syncLocalSequencesToFirestore(
     signerAlias: string;
     consentAccepted: boolean;
     consentTimestamp: number | null;
+    onProgress?: (progress: SyncProgressUpdate) => void;
   }
 ): Promise<SyncBatchSummary> {
   const user = auth.currentUser;
@@ -169,6 +207,16 @@ export async function syncLocalSequencesToFirestore(
   }
   if (!user.emailVerified) {
     throw new Error('Verified Google account email is required before uploading sequences.');
+  }
+  if (!options.consentAccepted || options.consentTimestamp === null) {
+    throw new Error(
+      'Dataset upload blocked: explicit landmark-collection consent must be accepted before syncing.'
+    );
+  }
+  if (isSharedPlaceholderSignerId(options.signerAlias)) {
+    throw new Error(
+      `Cannot sync with shared placeholder signer ID "${options.signerAlias}". Assign a unique pseudonymous signer ID.`
+    );
   }
 
   await syncPrivateContributorProfile({
@@ -207,17 +255,67 @@ export async function syncLocalSequencesToFirestore(
     errors: [],
   };
 
-  for (const seq of localSequences) {
+  const total = localSequences.length;
+  options.onProgress?.({
+    processed: 0,
+    total,
+    uploaded: 0,
+    updated: 0,
+    skippedDuplicates: 0,
+    failed: 0,
+  });
+
+  for (let idx = 0; idx < total; idx += 1) {
+    const rawSeq = localSequences[idx];
+    const seq = hydrateLegacySequenceRecord(rawSeq);
+
+    if (!seq) {
+      summary.failed += 1;
+      summary.errors.push(`Sequence "${rawSeq?.sequenceId ?? 'unknown'}" failed nested frame validation.`);
+      options.onProgress?.({
+        processed: idx + 1,
+        total,
+        uploaded: summary.uploaded,
+        updated: summary.updated,
+        skippedDuplicates: summary.skippedDuplicates,
+        failed: summary.failed,
+        currentSequenceId: rawSeq?.sequenceId,
+        currentLabel: rawSeq?.label,
+      });
+      continue;
+    }
+
+    if (isSharedPlaceholderSignerId(seq.signerId)) {
+      summary.failed += 1;
+      summary.errors.push(
+        `Sequence "${seq.sequenceId}" uses disallowed placeholder signerId "${seq.signerId}".`
+      );
+      options.onProgress?.({
+        processed: idx + 1,
+        total,
+        uploaded: summary.uploaded,
+        updated: summary.updated,
+        skippedDuplicates: summary.skippedDuplicates,
+        failed: summary.failed,
+        currentSequenceId: seq.sequenceId,
+        currentLabel: seq.label,
+      });
+      continue;
+    }
+
     const safeSeqId = sanitizeSafeId(seq.sequenceId);
     const safeHash = sanitizeSafeId(seq.contentHash);
     const hashDocId = `${user.uid}_${safeHash}`;
+    const safeCategory = normalizeCategoryForCloud(seq.category);
 
-    // Already uploaded previously -> update verification/label if pending-sync
+    // Already uploaded previously -> update verification/label/category if pending-sync
     if (existingSeqIds.has(safeSeqId)) {
       if (seq.syncStatus !== 'synced') {
         const seqRef = doc(db, 'sequences', safeSeqId);
         try {
           await updateDoc(seqRef, {
+            category: safeCategory,
+            label: sanitizeShortString(seq.label, MAX_LABEL_LENGTH, 'unlabeled'),
             verificationStatus: seq.verificationStatus,
             verifiedBy: seq.verifiedBy ? sanitizeShortString(seq.verifiedBy, 64, 'reviewer') : null,
             verifiedAt: seq.verifiedAt ?? null,
@@ -225,6 +323,7 @@ export async function syncLocalSequencesToFirestore(
           });
           await datasetStorageService.saveSequence({
             ...seq,
+            category: safeCategory,
             syncStatus: 'synced',
             cloudOwnerUid: user.uid,
           });
@@ -236,6 +335,16 @@ export async function syncLocalSequencesToFirestore(
           );
         }
       }
+      options.onProgress?.({
+        processed: idx + 1,
+        total,
+        uploaded: summary.uploaded,
+        updated: summary.updated,
+        skippedDuplicates: summary.skippedDuplicates,
+        failed: summary.failed,
+        currentSequenceId: seq.sequenceId,
+        currentLabel: seq.label,
+      });
       continue;
     }
 
@@ -245,54 +354,66 @@ export async function syncLocalSequencesToFirestore(
       if (seq.syncStatus !== 'synced') {
         await datasetStorageService.saveSequence({
           ...seq,
+          category: safeCategory,
           syncStatus: 'synced',
           cloudOwnerUid: user.uid,
         });
       }
+      options.onProgress?.({
+        processed: idx + 1,
+        total,
+        uploaded: summary.uploaded,
+        updated: summary.updated,
+        skippedDuplicates: summary.skippedDuplicates,
+        failed: summary.failed,
+        currentSequenceId: seq.sequenceId,
+        currentLabel: seq.label,
+      });
       continue;
     }
 
-    const compactFrames = compactFramesForFirestore(seq.frames);
-    const seqQuality = seq.quality ?? evaluateSequenceQuality(seq.frames, seq.captureMode);
-
-    const sequencePayload = {
-      sequenceId: safeSeqId,
-      ownerUid: user.uid,
-      signerId: sanitizeShortString(seq.signerId, MAX_SIGNER_ID_LENGTH, 'signer_01'),
-      sessionId: sanitizeShortString(seq.sessionId, 64, 'anon-session'),
-      label: sanitizeShortString(seq.label, MAX_LABEL_LENGTH, 'unlabeled'),
-      verificationStatus: seq.verificationStatus,
-      captureMode: seq.captureMode,
-      frameCount: compactFrames.length,
-      durationMs: Math.max(0, Math.min(600000, seq.durationMs)),
-      handCountMode: seq.handCountMode,
-      dominantHandednessOrder: sanitizeShortString(seq.dominantHandednessOrder, 32, 'Unknown'),
-      startedAt: seq.startedAt,
-      endedAt: seq.endedAt,
-      isoTimestamp: sanitizeShortString(seq.isoTimestamp, 40, new Date().toISOString()),
-      contentHash: safeHash,
-      duplicateOfId: seq.duplicateOfId ? sanitizeSafeId(seq.duplicateOfId) : null,
-      isAnonymizedResearch: Boolean(options.shareAnonymizedResearch),
-      qualityGrade: seqQuality.grade,
-      qualityCompleteness: seqQuality.completenessScore,
-      qualityVisibility: seqQuality.visibilityScore,
-      qualityStability: seqQuality.stabilityScore,
-      frames: compactFrames,
-      verifiedBy: seq.verifiedBy ? sanitizeShortString(seq.verifiedBy, 64, 'reviewer') : null,
-      verifiedAt: seq.verifiedAt ?? null,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    const hashPayload = {
-      hashDocId,
-      ownerUid: user.uid,
-      sequenceId: safeSeqId,
-      contentHash: safeHash,
-      createdAt: serverTimestamp(),
-    };
-
     try {
+      const compactFrames = compactFramesForFirestore(seq.frames);
+      const seqQuality = seq.quality ?? evaluateSequenceQuality(seq.frames, seq.captureMode);
+
+      const sequencePayload = {
+        sequenceId: safeSeqId,
+        ownerUid: user.uid,
+        signerId: seq.signerId.trim().slice(0, MAX_SIGNER_ID_LENGTH),
+        sessionId: sanitizeShortString(seq.sessionId, 64, 'anon-session'),
+        category: safeCategory,
+        label: sanitizeShortString(seq.label, MAX_LABEL_LENGTH, 'unlabeled'),
+        verificationStatus: seq.verificationStatus,
+        captureMode: seq.captureMode,
+        frameCount: compactFrames.length,
+        durationMs: Math.max(0, Math.min(600000, seq.durationMs)),
+        handCountMode: seq.handCountMode,
+        dominantHandednessOrder: sanitizeShortString(seq.dominantHandednessOrder, 32, 'Unknown'),
+        startedAt: seq.startedAt,
+        endedAt: seq.endedAt,
+        isoTimestamp: sanitizeShortString(seq.isoTimestamp, 40, new Date().toISOString()),
+        contentHash: safeHash,
+        duplicateOfId: seq.duplicateOfId ? sanitizeSafeId(seq.duplicateOfId) : null,
+        isAnonymizedResearch: Boolean(options.shareAnonymizedResearch),
+        qualityGrade: seqQuality.grade,
+        qualityCompleteness: seqQuality.completenessScore,
+        qualityVisibility: seqQuality.visibilityScore,
+        qualityStability: seqQuality.stabilityScore,
+        frames: compactFrames,
+        verifiedBy: seq.verifiedBy ? sanitizeShortString(seq.verifiedBy, 64, 'reviewer') : null,
+        verifiedAt: seq.verifiedAt ?? null,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+
+      const hashPayload = {
+        hashDocId,
+        ownerUid: user.uid,
+        sequenceId: safeSeqId,
+        contentHash: safeHash,
+        createdAt: serverTimestamp(),
+      };
+
       const batch = writeBatch(db);
       batch.set(doc(db, 'sequenceHashes', hashDocId), hashPayload);
       batch.set(doc(db, 'sequences', safeSeqId), sequencePayload);
@@ -302,6 +423,7 @@ export async function syncLocalSequencesToFirestore(
       existingHashes.add(hashDocId);
       await datasetStorageService.saveSequence({
         ...seq,
+        category: safeCategory,
         syncStatus: 'synced',
         cloudOwnerUid: user.uid,
       });
@@ -314,6 +436,17 @@ export async function syncLocalSequencesToFirestore(
         summary.errors.push(wrapped instanceof Error ? wrapped.message : String(wrapped));
       }
     }
+
+    options.onProgress?.({
+      processed: idx + 1,
+      total,
+      uploaded: summary.uploaded,
+      updated: summary.updated,
+      skippedDuplicates: summary.skippedDuplicates,
+      failed: summary.failed,
+      currentSequenceId: seq.sequenceId,
+      currentLabel: seq.label,
+    });
   }
 
   // Update non-PII contributor counter doc
@@ -324,7 +457,7 @@ export async function syncLocalSequencesToFirestore(
 
   try {
     const statSnap = await getDoc(statsRef);
-    const safeAlias = sanitizeShortString(options.signerAlias, MAX_SIGNER_ID_LENGTH, 'signer_01');
+    const safeAlias = options.signerAlias.trim().slice(0, MAX_SIGNER_ID_LENGTH);
     if (statSnap.exists()) {
       await updateDoc(statsRef, {
         signerAlias: safeAlias,

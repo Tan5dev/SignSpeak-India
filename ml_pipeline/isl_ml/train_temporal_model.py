@@ -68,20 +68,24 @@ def main() -> None:
     parser.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN)
     parser.add_argument("--verified-only", action="store_true")
     parser.add_argument("--oversample", action="store_true")
+    parser.add_argument("--category", choices=["ALL", "ISL_SIGN", "HAND_ACTION"], default="ISL_SIGN")
     args = parser.parse_args()
 
     dataset = load_dataset(
         args.dataset,
         max_seq_len=args.max_seq_len,
         verified_only=args.verified_only,
+        category=args.category,
     )
     splits = split_dataset_signer_aware(dataset)
     num_classes = len(dataset.label_names)
 
     is_static = args.arch == "static_mlp"
-    X_train_raw = build_static_features(splits.X_train) if is_static else splits.X_train
-    X_val = build_static_features(splits.X_val) if is_static else splits.X_val
-    X_test = build_static_features(splits.X_test) if is_static else splits.X_test
+    X_train_raw = (
+        build_static_features(splits.X_train, splits.mask_train) if is_static else splits.X_train
+    )
+    X_val = build_static_features(splits.X_val, splits.mask_val) if is_static else splits.X_val
+    X_test = build_static_features(splits.X_test, splits.mask_test) if is_static else splits.X_test
 
     X_train, y_train = X_train_raw, splits.y_train
     if args.oversample:
@@ -133,10 +137,12 @@ def main() -> None:
         version_dir / "test_split.npz",
         X_test=X_test,
         y_test=splits.y_test,
+        mask_test=splits.mask_test,
     )
 
     metadata = {
         "modelVersion": args.version,
+        "category": args.category,
         "architecture": args.arch,
         "mode": "static" if is_static else "temporal",
         "labels": dataset.label_names,
@@ -146,6 +152,11 @@ def main() -> None:
         "verifiedOnly": bool(args.verified_only),
         "signerIndependent": splits.signer_independent,
         "splitNote": splits.split_note,
+        "calibration": {
+            "method": "uncalibrated",
+            "temperature": 1.0,
+            "calibratedAtEvaluation": False,
+        },
         "splitSizes": {
             "train": int(X_train.shape[0]),
             "val": int(X_val.shape[0]),

@@ -44,6 +44,7 @@ def main() -> None:
     tfjs_manifest = {
         "schema": "signspeak-tfjs-manifest-v1",
         "modelVersion": metadata["modelVersion"],
+        "category": metadata.get("category", "ISL_SIGN"),
         "architecture": metadata.get("architecture", "lstm"),
         "mode": metadata.get("mode", "temporal"),
         "labels": metadata["labels"],
@@ -51,6 +52,14 @@ def main() -> None:
         "featureDim": int(metadata["featureDim"]),
         "trainedAt": metadata["trainedAt"],
         "signerIndependent": bool(metadata.get("signerIndependent", False)),
+        "calibration": metadata.get(
+            "calibration",
+            {
+                "method": "uncalibrated",
+                "temperature": 1.0,
+                "calibratedAtEvaluation": False,
+            },
+        ),
     }
 
     with (out_dir / "tfjs_metadata.json").open("w", encoding="utf-8") as f:

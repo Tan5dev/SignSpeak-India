@@ -7,6 +7,22 @@ export type PageId =
   | 'about'
   | 'team';
 
+export type GestureCategory = 'ISL_SIGN' | 'HAND_ACTION';
+
+export type RecognitionMode = 'ISL_SIGN' | 'HAND_ACTION' | 'AUTO';
+
+export type ModelReadinessState =
+  | 'READY'
+  | 'MODEL_NOT_TRAINED'
+  | 'MODEL_NOT_LOADED';
+
+export interface ModelCalibrationProfile {
+  method: 'temperature_scaling' | 'isotonic' | 'uncalibrated';
+  temperature: number;
+  calibratedAtEvaluation: boolean;
+  note?: string;
+}
+
 export interface HandLandmarkPoint {
   x: number;
   y: number;
@@ -33,18 +49,43 @@ export type RecognitionStatus =
   | 'no_hand'
   | 'landmarks_no_model'
   | 'unknown_sign'
+  | 'ambiguous_sign'
   | 'recognized'
   | 'error';
 
+export interface CategoryPredictionCandidate {
+  category: GestureCategory;
+  label: string;
+  rawConfidence: number;
+  calibratedConfidence: number;
+  isCalibrated: boolean;
+  thresholdApplied: number;
+  passedThreshold: boolean;
+  modelName: string;
+  modelVersion: string;
+}
+
 export interface RecognitionOutput {
-  status: 'recognized' | 'model_not_connected' | 'insufficient_data' | 'unknown_sign';
+  status:
+    | 'recognized'
+    | 'model_not_connected'
+    | 'insufficient_data'
+    | 'unknown_sign'
+    | 'ambiguous_sign';
+  readinessState?: ModelReadinessState;
+  outcomeTag?: 'UNKNOWN' | 'AMBIGUOUS' | 'MODEL_NOT_TRAINED' | 'MODEL_NOT_LOADED';
+  mode?: RecognitionMode;
+  category?: GestureCategory;
   recognizedText: string | null;
   confidence: number | null;
+  calibratedConfidence?: number | null;
+  isCalibrated?: boolean;
   modelName: string | null;
   modelVersion?: string;
   inferenceLatencyMs?: number;
   isNewStabilizedEvent?: boolean;
   alternatives?: Array<{ label: string; confidence: number }>;
+  categoryCandidates?: CategoryPredictionCandidate[];
   message: string;
   timestamp: number;
 }
@@ -54,6 +95,7 @@ export interface TranslationHistoryItem {
   text: string;
   confidence: number | null;
   source: 'isl-model' | 'speech-test';
+  category?: GestureCategory;
   timestamp: number;
   handCount: number;
 }

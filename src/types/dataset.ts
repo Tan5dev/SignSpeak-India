@@ -1,4 +1,6 @@
-import type { HandLandmarkPoint } from './isl';
+import type { GestureCategory, HandLandmarkPoint } from './isl';
+
+export type { GestureCategory };
 
 export type HandednessLabel = 'Left' | 'Right' | 'Unknown';
 
@@ -6,10 +8,35 @@ export type VerificationStatus = 'unverified' | 'needs_review' | 'verified';
 
 export type QualityGrade = 'high' | 'medium' | 'low';
 
+/**
+ * Initial experimental working labels per category.
+ * User-editable and explicitly distinct from certified official ISL ground truth.
+ */
+export const ISL_SIGN_STARTER_LABELS = [
+  'HELLO',
+  'YES',
+  'NO',
+  'THANK_YOU',
+  'PLEASE',
+] as const;
+
+export const HAND_ACTION_STARTER_LABELS = [
+  'WAVE',
+  'POINT',
+  'THUMBS_UP',
+  'OPEN_PALM',
+  'FIST',
+] as const;
+
+export const CATEGORY_STARTER_LABELS: Record<GestureCategory, readonly string[]> = {
+  ISL_SIGN: ISL_SIGN_STARTER_LABELS,
+  HAND_ACTION: HAND_ACTION_STARTER_LABELS,
+};
+
 export interface DatasetHandSample {
   /**
    * Canonical slot index after deterministic ordering:
-   * - 1-hand sample: slotIndex = 0 (or canonical slot when padded for ML)
+   * - 1-hand sample: Left/Unknown -> slot 0, Right -> slot 1 (in sequence arrays) or slot 0 in legacy frame list
    * - 2-hand sample: Left hand = 0, Right hand = 1 (tie-broken by wrist X coordinate)
    */
   slotIndex: 0 | 1;
@@ -36,6 +63,13 @@ export interface SequenceFrameRecord {
   handednessOrder: string;
 }
 
+export interface FrameHandednessEntry {
+  left: HandednessLabel | null;
+  right: HandednessLabel | null;
+  presentSlots: Array<'Left' | 'Right'>;
+  order: string;
+}
+
 export interface SequenceQualityReport {
   grade: QualityGrade;
   completenessScore: number; // 0 - 1
@@ -49,11 +83,33 @@ export interface SequenceQualityReport {
 export interface LandmarkSequenceRecord {
   id: string; // Same as sequenceId for primary key
   sequenceId: string;
+  signerId: string;
+  sessionId: string;
+  category: GestureCategory;
   label: string;
   verificationStatus: VerificationStatus;
   verifiedBy?: string;
   verifiedAt?: number;
   captureMode: 'sequence' | 'snapshot';
+  /**
+   * Unified sequence arrays preserving per-frame timestamps, Left/Right hand coordinates,
+   * missing-hand masks, and handedness alongside structured `frames`.
+   */
+  timestamps: number[];
+  leftHandLandmarks: Array<HandLandmarkPoint[] | null>;
+  rightHandLandmarks: Array<HandLandmarkPoint[] | null>;
+  handPresenceMasks: Array<[0 | 1, 0 | 1]>;
+  handedness: FrameHandednessEntry[];
+  /**
+   * Temporal 30-frame normalization padding metadata.
+   */
+  originalFrameCount: number;
+  originalSequenceDuration: number;
+  validFrameCount: number;
+  frameValidityMask: Array<0 | 1>;
+  /**
+   * Structured frame history preserved for replay, quality scoring, and cloud sync.
+   */
   frames: SequenceFrameRecord[];
   frameCount: number;
   durationMs: number;
@@ -62,8 +118,6 @@ export interface LandmarkSequenceRecord {
   startedAt: number;
   endedAt: number;
   isoTimestamp: string;
-  signerId: string;
-  sessionId: string;
   contentHash: string;
   duplicateOfId?: string | null;
   quality: SequenceQualityReport;
@@ -88,6 +142,7 @@ export interface LandmarkSampleRecord {
 
 export interface LabelSummary {
   label: string;
+  category: GestureCategory;
   totalCount: number;
   totalFrames: number;
   verifiedCount: number;
@@ -100,6 +155,7 @@ export interface LabelSummary {
 
 export interface ClassBalanceEntry {
   label: string;
+  category: GestureCategory;
   sequenceCount: number;
   verifiedCount: number;
   sharePercent: number;
@@ -109,6 +165,8 @@ export interface ClassBalanceEntry {
 export interface DatasetStatistics {
   totalSequences: number;
   totalFrames: number;
+  islSignSequences: number;
+  handActionSequences: number;
   verifiedSequences: number;
   needsReviewSequences: number;
   unverifiedSequences: number;
