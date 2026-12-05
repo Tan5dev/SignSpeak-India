@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   Camera,
   CameraOff,
   CheckCircle2,
   Circle,
+  Cloud,
+  CloudUpload,
   Database,
   Download,
   Eye,
@@ -13,29 +16,53 @@ import {
   FileSpreadsheet,
   FlipHorizontal2,
   Hand,
-  Info,
   Loader2,
+  LogIn,
+  LogOut,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Square,
   Trash2,
+  UserCheck,
 } from 'lucide-react';
+import type { User } from 'firebase/auth';
 import { ConfirmActionModal } from '../components/ConfirmActionModal';
-import { SamplePreviewModal } from '../components/SamplePreviewModal';
+import { SequencePreviewModal } from '../components/SequencePreviewModal';
 import { useHandTrackingCamera } from '../hooks/useHandTrackingCamera';
 import {
+  computeDatasetStatistics,
   computeLabelSummaries,
   datasetStorageService,
-  exportSamplesAsCsv,
-  exportSamplesAsJson,
+  exportSequencesAsCsv,
+  exportSequencesAsJson,
   getOrCreateAnonymousSessionId,
+  getOrCreateSignerId,
+  loadConsentState,
   rotateAnonymousSessionId,
+  saveConsentState,
+  saveSignerIdPreference,
 } from '../services/dataset/DatasetStorageService';
 import {
   MAX_LABEL_LENGTH,
-  validateAndBuildSample,
+  MAX_SIGNER_ID_LENGTH,
+  type RawFrameCaptureInput,
+  findNearDuplicateSequence,
+  validateAndBuildSequence,
 } from '../services/dataset/LandmarkValidator';
-import type { LandmarkSampleRecord } from '../types/dataset';
+import {
+  deleteCloudSequenceIfOwned,
+  signInWithGoogleContributor,
+  signOutContributor,
+  subscribeToAuthState,
+  syncLocalSequencesToFirestore,
+} from '../services/firebase/FirebaseSyncService';
+import { formatSyncErrorMessage } from '../services/firebase/firebaseClient';
+import type {
+  DatasetConsentState,
+  LandmarkSequenceRecord,
+  VerificationStatus,
+} from '../types/dataset';
 import type { DetectedHand } from '../types/isl';
 
 const STARTER_WORKING_LABELS = [
@@ -48,44 +75,67 @@ const STARTER_WORKING_LABELS = [
 ];
 
 const CAPTURE_INTERVALS_MS = [
-  { value: 100, label: '100 ms (~10/sec)' },
-  { value: 150, label: '150 ms (~6.5/sec)' },
-  { value: 300, label: '300 ms (~3.3/sec)' },
-  { value: 500, label: '500 ms (2/sec)' },
+  { value: 50, label: '50 ms (~20 fps)' },
+  { value: 80, label: '80 ms (~12.5 fps)' },
+  { value: 120, label: '120 ms (~8 fps)' },
+  { value: 200, label: '200 ms (5 fps)' },
+];
+
+const SEQUENCE_TARGET_FRAMES = [
+  { value: 16, label: '16 frames (Standard)' },
+  { value: 24, label: '24 frames (Extended)' },
+  { value: 32, label: '32 frames (Long motion)' },
+  { value: 0, label: 'Manual stop only' },
 ];
 
 type PendingConfirmation =
-  | { type: 'delete-sample'; sample: LandmarkSampleRecord }
+  | { type: 'delete-sequence'; sequence: LandmarkSequenceRecord }
   | { type: 'delete-label'; label: string; count: number }
   | { type: 'clear-all'; count: number }
   | null;
 
 export const DatasetCollectionPage: React.FC = () => {
   const [workingLabel, setWorkingLabel] = useState<string>('namaste_draft');
+  const [signerId, setSignerId] = useState<string>(() => getOrCreateSignerId());
   const [sessionId, setSessionId] = useState<string>(() => getOrCreateAnonymousSessionId());
-  const [captureIntervalMs, setCaptureIntervalMs] = useState<number>(150);
+  const [consentState, setConsentState] = useState<DatasetConsentState>(() => loadConsentState());
+
+  const [captureIntervalMs, setCaptureIntervalMs] = useState<number>(80);
+  const [targetFrameCount, setTargetFrameCount] = useState<number>(16);
 
   const [isRecording, setIsRecording] = useState<boolean>(false);
-  const [sessionSavedCount, setSessionSavedCount] = useState<number>(0);
+  const [capturedFrameCount, setCapturedFrameCount] = useState<number>(0);
   const [skippedNoHandFrames, setSkippedNoHandFrames] = useState<number>(0);
-  const [validationRejectedCount, setValidationRejectedCount] = useState<number>(0);
   const [captureFeedback, setCaptureFeedback] = useState<string | null>(null);
 
-  const [samples, setSamples] = useState<LandmarkSampleRecord[]>([]);
+  const [sequences, setSequences] = useState<LandmarkSequenceRecord[]>([]);
   const [isLoadingDataset, setIsLoadingDataset] = useState<boolean>(true);
   const [storageError, setStorageError] = useState<string | null>(null);
 
   const [labelFilter, setLabelFilter] = useState<string>('ALL');
-  const [previewSample, setPreviewSample] = useState<LandmarkSampleRecord | null>(null);
+  const [verificationFilter, setVerificationFilter] = useState<'ALL' | VerificationStatus>('ALL');
+  const [previewSequence, setPreviewSequence] = useState<LandmarkSequenceRecord | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation>(null);
   const [isMutatingStorage, setIsMutatingStorage] = useState<boolean>(false);
 
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(false);
+  const [isSyncingCloud, setIsSyncingCloud] = useState<boolean>(false);
+  const [shareAnonymizedResearch, setShareAnonymizedResearch] = useState<boolean>(true);
+  const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+
   const isRecordingRef = useRef<boolean>(isRecording);
   const workingLabelRef = useRef<string>(workingLabel);
+  const signerIdRef = useRef<string>(signerId);
   const sessionIdRef = useRef<string>(sessionId);
   const captureIntervalRef = useRef<number>(captureIntervalMs);
+  const targetFrameCountRef = useRef<number>(targetFrameCount);
+  const consentRef = useRef<DatasetConsentState>(consentState);
+  const sequencesRef = useRef<LandmarkSequenceRecord[]>(sequences);
+
   const lastCaptureTimeRef = useRef<number>(0);
-  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const activeSequenceFramesRef = useRef<RawFrameCaptureInput[]>([]);
+  const finalizingRef = useRef<boolean>(false);
 
   useEffect(() => {
     isRecordingRef.current = isRecording;
@@ -96,12 +146,30 @@ export const DatasetCollectionPage: React.FC = () => {
   }, [workingLabel]);
 
   useEffect(() => {
+    signerIdRef.current = signerId;
+    saveSignerIdPreference(signerId);
+  }, [signerId]);
+
+  useEffect(() => {
     sessionIdRef.current = sessionId;
   }, [sessionId]);
 
   useEffect(() => {
     captureIntervalRef.current = captureIntervalMs;
   }, [captureIntervalMs]);
+
+  useEffect(() => {
+    targetFrameCountRef.current = targetFrameCount;
+  }, [targetFrameCount]);
+
+  useEffect(() => {
+    consentRef.current = consentState;
+    saveConsentState(consentState);
+  }, [consentState]);
+
+  useEffect(() => {
+    sequencesRef.current = sequences;
+  }, [sequences]);
 
   const loadDatasetFromIndexedDB = useCallback(async () => {
     if (!datasetStorageService.isSupported()) {
@@ -112,8 +180,8 @@ export const DatasetCollectionPage: React.FC = () => {
 
     try {
       setStorageError(null);
-      const records = await datasetStorageService.getAllSamples();
-      setSamples(records);
+      const records = await datasetStorageService.getAllSequences();
+      setSequences(records);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load local IndexedDB dataset.';
       setStorageError(msg);
@@ -124,41 +192,76 @@ export const DatasetCollectionPage: React.FC = () => {
 
   useEffect(() => {
     void loadDatasetFromIndexedDB();
+    const unsub = subscribeToAuthState((user) => {
+      setCloudUser(user);
+    });
+    return () => unsub();
   }, [loadDatasetFromIndexedDB]);
 
-  const persistCapturedHands = useCallback((hands: DetectedHand[], timestampMs: number) => {
-    const validation = validateAndBuildSample({
-      label: workingLabelRef.current,
-      hands,
-      timestamp: timestampMs,
-      sessionId: sessionIdRef.current,
-    });
+  const finalizeAndSaveSequence = useCallback(
+    async (rawFrames: RawFrameCaptureInput[], mode: 'sequence' | 'snapshot') => {
+      if (finalizingRef.current) return;
+      finalizingRef.current = true;
+      setIsRecording(false);
 
-    if (!validation.valid) {
-      setValidationRejectedCount((prev) => prev + 1);
-      setCaptureFeedback(validation.errors[0]);
-      return;
-    }
+      try {
+        if (rawFrames.length === 0) {
+          setCaptureFeedback('No hand-landmark frames were captured. Keep hands visible and retry.');
+          return;
+        }
 
-    const validSample = validation.sample;
-    writeQueueRef.current = writeQueueRef.current
-      .then(async () => {
-        await datasetStorageService.saveSample(validSample);
-        setSamples((prev) => [validSample, ...prev]);
-        setSessionSavedCount((prev) => prev + 1);
+        const validation = validateAndBuildSequence({
+          label: workingLabelRef.current,
+          signerId: signerIdRef.current,
+          sessionId: sessionIdRef.current,
+          captureMode: mode,
+          rawFrames,
+        });
+
+        if (!validation.valid) {
+          setCaptureFeedback(validation.errors[0]);
+          return;
+        }
+
+        let seqRecord = validation.sequence;
+        const dupMatch = findNearDuplicateSequence(seqRecord, sequencesRef.current);
+
+        if (dupMatch && consentRef.current.skipDuplicateSequences) {
+          setCaptureFeedback(
+            `Skipped near-duplicate ${mode} (similarity ${(dupMatch.similarity * 100).toFixed(
+              1
+            )}% with ${dupMatch.duplicateId}). Vary hand angle or disable duplicate skip.`
+          );
+          return;
+        }
+
+        if (dupMatch) {
+          seqRecord = {
+            ...seqRecord,
+            duplicateOfId: dupMatch.duplicateId,
+          };
+        }
+
+        await datasetStorageService.saveSequence(seqRecord);
+        setSequences((prev) => [seqRecord, ...prev]);
+
         setCaptureFeedback(
-          `Saved ${validSample.handCount}-hand sample (${validSample.handednessOrder}) to "${validSample.label}"`
+          `Saved ${seqRecord.frameCount}-frame ${seqRecord.captureMode} (${seqRecord.quality.grade} quality, ${seqRecord.dominantHandednessOrder}) to "${seqRecord.label}".`
         );
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : 'Failed to store landmark sample.';
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to store landmark sequence.';
         setStorageError(msg);
-      });
-  }, []);
+      } finally {
+        activeSequenceFramesRef.current = [];
+        finalizingRef.current = false;
+      }
+    },
+    []
+  );
 
   const handleHandsFrame = useCallback(
     (hands: DetectedHand[], timestampMs: number) => {
-      if (!isRecordingRef.current) return;
+      if (!isRecordingRef.current || finalizingRef.current) return;
 
       const nowPerf = performance.now();
       if (nowPerf - lastCaptureTimeRef.current < captureIntervalRef.current) {
@@ -171,14 +274,39 @@ export const DatasetCollectionPage: React.FC = () => {
         return;
       }
 
-      persistCapturedHands(hands, timestampMs);
+      const clonedHands: DetectedHand[] = hands.map((h) => ({
+        handedness: h.handedness,
+        score: h.score,
+        landmarks: h.landmarks.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
+        worldLandmarks: h.worldLandmarks?.map((pt) => ({ x: pt.x, y: pt.y, z: pt.z })),
+      }));
+
+      activeSequenceFramesRef.current.push({
+        hands: clonedHands,
+        timestamp: timestampMs,
+      });
+
+      const nextCount = activeSequenceFramesRef.current.length;
+      setCapturedFrameCount(nextCount);
+
+      const target = targetFrameCountRef.current;
+      if (target > 0 && nextCount >= target) {
+        const bufferCopy = [...activeSequenceFramesRef.current];
+        void finalizeAndSaveSequence(bufferCopy, 'sequence');
+      }
     },
-    [persistCapturedHands]
+    [finalizeAndSaveSequence]
   );
 
   const handleCameraStopped = useCallback(() => {
-    setIsRecording(false);
-  }, []);
+    if (isRecordingRef.current && activeSequenceFramesRef.current.length > 0) {
+      const bufferCopy = [...activeSequenceFramesRef.current];
+      void finalizeAndSaveSequence(bufferCopy, 'sequence');
+    } else {
+      setIsRecording(false);
+      activeSequenceFramesRef.current = [];
+    }
+  }, [finalizeAndSaveSequence]);
 
   const {
     videoRef,
@@ -198,34 +326,46 @@ export const DatasetCollectionPage: React.FC = () => {
   });
 
   const handleStartRecording = () => {
-    const trimmed = workingLabel.trim();
-    if (!trimmed) {
+    if (!consentState.consentAccepted) {
+      setCaptureFeedback('Accept the local landmark consent notice below before recording.');
+      return;
+    }
+    if (!workingLabel.trim()) {
       setCaptureFeedback('Enter a working sign label before starting recording.');
       return;
     }
-    if (cameraState !== 'active') {
-      setCaptureFeedback('Start the camera before recording landmark samples.');
+    if (!signerId.trim()) {
+      setCaptureFeedback('Enter a pseudonymous signer ID (e.g., signer_01) before recording.');
       return;
     }
+    if (cameraState !== 'active') {
+      setCaptureFeedback('Start the camera before recording a sign sequence.');
+      return;
+    }
+
     setStorageError(null);
-    setSessionSavedCount(0);
+    setCapturedFrameCount(0);
     setSkippedNoHandFrames(0);
-    setValidationRejectedCount(0);
+    activeSequenceFramesRef.current = [];
     lastCaptureTimeRef.current = 0;
     setIsRecording(true);
-    setCaptureFeedback(`Recording active for "${trimmed}". Perform the sign in camera view.`);
-  };
-
-  const handleStopRecording = () => {
-    setIsRecording(false);
     setCaptureFeedback(
-      `Recording stopped. Captured ${sessionSavedCount} validated sample${
-        sessionSavedCount === 1 ? '' : 's'
-      } in this burst.`
+      `Recording sequence for "${workingLabel.trim()}" (${
+        targetFrameCount > 0 ? `auto-stops at ${targetFrameCount} frames` : 'click Stop Recording when done'
+      }).`
     );
   };
 
-  const handleCaptureSingleSample = () => {
+  const handleStopRecording = () => {
+    const bufferCopy = [...activeSequenceFramesRef.current];
+    void finalizeAndSaveSequence(bufferCopy, 'sequence');
+  };
+
+  const handleCaptureSnapshot = () => {
+    if (!consentState.consentAccepted) {
+      setCaptureFeedback('Accept the local landmark consent notice below before recording.');
+      return;
+    }
     if (cameraState !== 'active') {
       setCaptureFeedback('Start the camera first to capture a snapshot.');
       return;
@@ -234,7 +374,7 @@ export const DatasetCollectionPage: React.FC = () => {
       setCaptureFeedback('No hand detected — hold one or both hands in view to capture.');
       return;
     }
-    persistCapturedHands(detectedHands, Date.now());
+    void finalizeAndSaveSequence([{ hands: detectedHands, timestamp: Date.now() }], 'snapshot');
   };
 
   const handleRotateSession = () => {
@@ -242,28 +382,68 @@ export const DatasetCollectionPage: React.FC = () => {
     setSessionId(nextId);
   };
 
-  const labelSummaries = useMemo(() => computeLabelSummaries(samples), [samples]);
+  const handleUpdateSequenceVerification = async (
+    sequenceId: string,
+    status: VerificationStatus
+  ) => {
+    try {
+      const updated = await datasetStorageService.updateVerificationStatus(
+        sequenceId,
+        status,
+        signerId
+      );
+      if (updated) {
+        setSequences((prev) => prev.map((s) => (s.id === sequenceId ? updated : s)));
+        setPreviewSequence((prev) => (prev?.id === sequenceId ? updated : prev));
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to update verification status.';
+      setStorageError(msg);
+    }
+  };
+
+  const handleBulkVerifyLabel = async (label: string, status: VerificationStatus) => {
+    try {
+      await datasetStorageService.updateLabelVerificationStatus(label, status, signerId);
+      await loadDatasetFromIndexedDB();
+      setCaptureFeedback(`Marked all "${label}" sequences as ${status.replace('_', ' ')}.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to bulk-update verification status.';
+      setStorageError(msg);
+    }
+  };
+
+  const labelSummaries = useMemo(() => computeLabelSummaries(sequences), [sequences]);
+  const datasetStats = useMemo(() => computeDatasetStatistics(sequences), [sequences]);
 
   const suggestedLabels = useMemo(() => {
     const existingNames = labelSummaries.map((item) => item.label);
     return Array.from(new Set([...existingNames, ...STARTER_WORKING_LABELS]));
   }, [labelSummaries]);
 
-  const filteredSamples = useMemo(() => {
-    if (labelFilter === 'ALL') return samples;
-    return samples.filter((s) => s.label === labelFilter);
-  }, [samples, labelFilter]);
-
-  const oneHandTotal = useMemo(
-    () => samples.filter((s) => s.handCount === 1).length,
-    [samples]
-  );
-  const twoHandTotal = useMemo(
-    () => samples.filter((s) => s.handCount === 2).length,
-    [samples]
-  );
+  const filteredSequences = useMemo(() => {
+    return sequences.filter((seq) => {
+      const matchesLabel = labelFilter === 'ALL' || seq.label === labelFilter;
+      const matchesVerification =
+        verificationFilter === 'ALL' || seq.verificationStatus === verificationFilter;
+      return matchesLabel && matchesVerification;
+    });
+  }, [sequences, labelFilter, verificationFilter]);
 
   const landmarkCount = detectedHands.reduce((sum, hand) => sum + hand.landmarks.length, 0);
+
+  const liveVisibilityPercent = useMemo(() => {
+    if (detectedHands.length === 0) return null;
+    let total = 0;
+    let inBounds = 0;
+    detectedHands.forEach((h) => {
+      h.landmarks.forEach((pt) => {
+        total += 1;
+        if (pt.x >= 0 && pt.x <= 1 && pt.y >= 0 && pt.y <= 1) inBounds += 1;
+      });
+    });
+    return total > 0 ? Math.round((inBounds / total) * 100) : 0;
+  }, [detectedHands]);
 
   const handleConfirmAction = async () => {
     if (!pendingConfirm) return;
@@ -271,28 +451,40 @@ export const DatasetCollectionPage: React.FC = () => {
     setStorageError(null);
 
     try {
-      if (pendingConfirm.type === 'delete-sample') {
-        const targetId = pendingConfirm.sample.id;
-        await datasetStorageService.deleteSample(targetId);
-        setSamples((prev) => prev.filter((item) => item.id !== targetId));
-        if (previewSample?.id === targetId) {
-          setPreviewSample(null);
+      if (pendingConfirm.type === 'delete-sequence') {
+        const targetSeq = pendingConfirm.sequence;
+        const targetId = targetSeq.id;
+        await datasetStorageService.deleteSequence(targetId);
+        if (cloudUser) {
+          await deleteCloudSequenceIfOwned(targetSeq).catch((err) => {
+            console.warn('Cloud sequence delete skipped:', err);
+          });
+        }
+        setSequences((prev) => prev.filter((item) => item.id !== targetId));
+        if (previewSequence?.id === targetId) {
+          setPreviewSequence(null);
         }
       } else if (pendingConfirm.type === 'delete-label') {
         const targetLabel = pendingConfirm.label;
-        await datasetStorageService.deleteSamplesByLabel(targetLabel);
-        setSamples((prev) => prev.filter((item) => item.label !== targetLabel));
+        const toDeleteCloud = sequencesRef.current.filter((item) => item.label === targetLabel);
+        await datasetStorageService.deleteSequencesByLabel(targetLabel);
+        if (cloudUser) {
+          for (const seq of toDeleteCloud) {
+            await deleteCloudSequenceIfOwned(seq).catch(() => {});
+          }
+        }
+        setSequences((prev) => prev.filter((item) => item.label !== targetLabel));
         if (labelFilter === targetLabel) {
           setLabelFilter('ALL');
         }
-        if (previewSample?.label === targetLabel) {
-          setPreviewSample(null);
+        if (previewSequence?.label === targetLabel) {
+          setPreviewSequence(null);
         }
       } else if (pendingConfirm.type === 'clear-all') {
-        await datasetStorageService.clearAllSamples();
-        setSamples([]);
+        await datasetStorageService.clearAllSequences();
+        setSequences([]);
         setLabelFilter('ALL');
-        setPreviewSample(null);
+        setPreviewSequence(null);
       }
       setPendingConfirm(null);
     } catch (err) {
@@ -303,21 +495,82 @@ export const DatasetCollectionPage: React.FC = () => {
     }
   };
 
+  const pendingSyncCount = useMemo(
+    () => sequences.filter((s) => s.syncStatus !== 'synced').length,
+    [sequences]
+  );
+
+  const handleGoogleSignIn = async () => {
+    setIsAuthenticating(true);
+    setStorageError(null);
+    setSyncFeedback(null);
+    try {
+      const signedInUser = await signInWithGoogleContributor();
+      setSyncFeedback(
+        `Signed in as verified contributor (${signedInUser.email ?? signedInUser.uid.slice(0, 8)}). Offline collection stays active.`
+      );
+    } catch (err) {
+      setStorageError(formatSyncErrorMessage(err));
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    setIsAuthenticating(true);
+    try {
+      await signOutContributor();
+      setSyncFeedback('Signed out. Offline IndexedDB capture remains enabled.');
+    } catch (err) {
+      setStorageError(formatSyncErrorMessage(err));
+    } finally {
+      setIsAuthenticating(false);
+    }
+  };
+
+  const handleSyncToFirestore = async () => {
+    if (!cloudUser) return;
+    setIsSyncingCloud(true);
+    setStorageError(null);
+    setSyncFeedback(null);
+    try {
+      const result = await syncLocalSequencesToFirestore(sequencesRef.current, {
+        shareAnonymizedResearch,
+        signerAlias: signerIdRef.current,
+        consentAccepted: consentRef.current.consentAccepted,
+        consentTimestamp: consentRef.current.consentTimestamp,
+      });
+      await loadDatasetFromIndexedDB();
+      setSyncFeedback(
+        `Firestore sync complete: ${result.uploaded} uploaded, ${result.updated} updated, ${result.skippedDuplicates} duplicate(s) skipped${
+          result.failed > 0 ? `, ${result.failed} failed` : ''
+        }.`
+      );
+      if (result.errors.length > 0) {
+        setStorageError(result.errors[0]);
+      }
+    } catch (err) {
+      setStorageError(formatSyncErrorMessage(err));
+    } finally {
+      setIsSyncingCloud(false);
+    }
+  };
+
   const confirmationDetails = useMemo(() => {
     if (!pendingConfirm) {
       return { title: '', description: '', confirmLabel: 'Confirm' };
     }
-    if (pendingConfirm.type === 'delete-sample') {
+    if (pendingConfirm.type === 'delete-sequence') {
       return {
-        title: 'Delete Landmark Sample?',
-        description: `Remove sample "${pendingConfirm.sample.id}" (${pendingConfirm.sample.label}, ${pendingConfirm.sample.handednessOrder}) from local IndexedDB storage? This cannot be undone.`,
-        confirmLabel: 'Delete Sample',
+        title: 'Delete Recorded Sequence?',
+        description: `Remove ${pendingConfirm.sequence.frameCount}-frame sequence "${pendingConfirm.sequence.id}" (${pendingConfirm.sequence.label}) from local IndexedDB storage?`,
+        confirmLabel: 'Delete Sequence',
       };
     }
     if (pendingConfirm.type === 'delete-label') {
       return {
         title: `Delete Label "${pendingConfirm.label}"?`,
-        description: `This will permanently delete all ${pendingConfirm.count} recorded landmark sample${
+        description: `This will permanently delete all ${pendingConfirm.count} recorded sequence${
           pendingConfirm.count === 1 ? '' : 's'
         } under "${pendingConfirm.label}" from IndexedDB.`,
         confirmLabel: 'Delete Label',
@@ -325,7 +578,7 @@ export const DatasetCollectionPage: React.FC = () => {
     }
     return {
       title: 'Clear Entire Local Dataset?',
-      description: `This will permanently delete all ${pendingConfirm.count} recorded landmark samples across every label from IndexedDB. Export JSON or CSV first if you need a backup.`,
+      description: `This will permanently delete all ${pendingConfirm.count} recorded sequences across every label from IndexedDB. Export JSON or CSV first if you need a backup.`,
       confirmLabel: 'Clear Dataset',
     };
   }, [pendingConfirm]);
@@ -336,28 +589,27 @@ export const DatasetCollectionPage: React.FC = () => {
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div className="space-y-1.5">
           <p className="text-xs font-medium text-cyan-300 tracking-wide">
-            Local Browser Training Data Recorder
+            Sequence-Based Landmark Dataset Infrastructure
           </p>
           <h1 className="font-display text-2xl sm:text-3xl font-semibold text-slate-50 tracking-tight">
             ISL Dataset Collection
           </h1>
           <p className="text-sm text-slate-300 max-w-2xl">
-            Record validated 1-hand and 2-hand MediaPipe landmark samples directly into local
-            IndexedDB for training future Indian Sign Language models.
+            Record consecutive 21-point dual-hand landmark sequences with normalized coordinates,
+            quality diagnostics, duplicate detection, and verification status directly in IndexedDB.
           </p>
         </div>
 
-        {/* Anonymous Session ID Control */}
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           <div className="px-3 py-2 rounded-lg glass-panel-subtle text-xs flex items-center gap-2">
-            <span className="text-slate-400">Session ID:</span>
+            <span className="text-slate-400">Session:</span>
             <span className="font-mono text-cyan-200">{sessionId}</span>
           </div>
           <button
             type="button"
             onClick={handleRotateSession}
             disabled={isRecording}
-            title="Generate a new anonymous signer session ID"
+            title="Generate a new anonymous session ID"
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-cyan-400/25 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -366,15 +618,159 @@ export const DatasetCollectionPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Verification & Privacy Notice */}
-      <div className="rounded-xl bg-[#091428]/80 border border-cyan-400/20 px-4 py-3 flex items-start gap-3 text-xs text-slate-300 leading-relaxed">
-        <Info className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
-        <p>
-          <strong className="text-slate-100 font-medium">Unverified Working Labels:</strong>{' '}
-          Labels recorded here are editable working tags for dataset creation and research. Unverified
-          recordings do not imply official or standardized ISL sign verification. All video frames
-          and IndexedDB records stay strictly inside your browser.
-        </p>
+      {/* Consent & Privacy Controls */}
+      <div className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <ShieldCheck className="w-5 h-5 text-cyan-300 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h2 className="font-display text-sm font-semibold text-slate-100">
+                Consent & Privacy Controls (Landmarks Only — No Video Saved)
+              </h2>
+              <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
+                Webcam frames remain strictly in browser memory and are never saved or uploaded.
+                Only numerical 21-point hand coordinates, timestamps, and working labels are stored
+                locally. Unverified working labels do not imply official ISL certification.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs shrink-0">
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-100 font-medium">
+              <input
+                type="checkbox"
+                checked={consentState.consentAccepted}
+                onChange={(e) =>
+                  setConsentState((prev) => ({
+                    ...prev,
+                    consentAccepted: e.target.checked,
+                    consentTimestamp: e.target.checked ? Date.now() : null,
+                  }))
+                }
+                className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+              />
+              <span>I consent to local landmark capture</span>
+            </label>
+
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+              <input
+                type="checkbox"
+                checked={consentState.skipDuplicateSequences}
+                onChange={(e) =>
+                  setConsentState((prev) => ({
+                    ...prev,
+                    skipDuplicateSequences: e.target.checked,
+                  }))
+                }
+                className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+              />
+              <span>Skip near-duplicates</span>
+            </label>
+
+            <label className="inline-flex items-center gap-2 cursor-pointer text-slate-300">
+              <input
+                type="checkbox"
+                checked={consentState.anonymizeExports}
+                onChange={(e) =>
+                  setConsentState((prev) => ({
+                    ...prev,
+                    anonymizeExports: e.target.checked,
+                  }))
+                }
+                className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+              />
+              <span>Anonymize Signer ID on export</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      {/* Firebase Cloud Sync & Multi-Contributor Panel */}
+      <div className="glass-panel rounded-2xl p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Cloud className="w-5 h-5 text-cyan-300 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="font-display text-sm font-semibold text-slate-100">
+                  Firebase Cloud Sync & Contributor Backup
+                </h2>
+                <span className="text-[11px] font-mono tabular-nums text-cyan-300">
+                  {pendingSyncCount} pending · {sequences.length - pendingSyncCount} synced
+                </span>
+              </div>
+              <p className="text-xs text-slate-300 leading-relaxed max-w-3xl">
+                {cloudUser
+                  ? `Connected as ${cloudUser.email ?? 'Verified Contributor'}. Account email is stored strictly inside private user rules; only pseudonymous landmarks and sequence hashes sync to Firestore.`
+                  : 'Optional multi-contributor synchronization. Local IndexedDB recording works offline without signing in.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            {cloudUser && (
+              <label className="inline-flex items-center gap-2 cursor-pointer text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={shareAnonymizedResearch}
+                  onChange={(e) => setShareAnonymizedResearch(e.target.checked)}
+                  className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+                />
+                <span>Share anonymized landmarks</span>
+              </label>
+            )}
+
+            {cloudUser ? (
+              <>
+                <button
+                  type="button"
+                  disabled={isSyncingCloud || sequences.length === 0 || isRecording}
+                  onClick={() => void handleSyncToFirestore()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-400 text-slate-950 hover:bg-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  {isSyncingCloud ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {isSyncingCloud ? 'Syncing...' : `Sync to Firestore (${pendingSyncCount})`}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isAuthenticating || isSyncingCloud}
+                  onClick={() => void handleGoogleSignOut()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-slate-700 bg-slate-900/70 text-slate-200 hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign Out</span>
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={isAuthenticating}
+                onClick={() => void handleGoogleSignIn()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-cyan-400/35 bg-cyan-400/15 text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+              >
+                {isAuthenticating ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="w-3.5 h-3.5" />
+                )}
+                <span>Sign In with Google to Sync</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {syncFeedback && (
+          <p className="text-xs text-cyan-200 rounded-lg bg-[#050C1B] border border-cyan-500/25 px-3 py-2 flex items-center gap-2">
+            <CheckCircle2 className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+            <span>{syncFeedback}</span>
+          </p>
+        )}
       </div>
 
       {storageError && (
@@ -387,7 +783,7 @@ export const DatasetCollectionPage: React.FC = () => {
         </div>
       )}
 
-      {/* Main Capture Workspace: Camera (7 cols) + Recording Controls (5 cols) */}
+      {/* Main Capture Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left: Shared MediaPipe Camera Viewport */}
         <div className="lg:col-span-7 glass-panel rounded-2xl p-4 sm:p-5 space-y-4">
@@ -447,7 +843,13 @@ export const DatasetCollectionPage: React.FC = () => {
             <div className="flex items-center gap-2 text-xs text-slate-300 font-mono tabular-nums">
               <span>Hands: {detectedHands.length}/2</span>
               <span aria-hidden="true" className="text-slate-600">·</span>
-              <span>Points: {landmarkCount}</span>
+              <span>Pts: {landmarkCount}</span>
+              {liveVisibilityPercent !== null && (
+                <>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span>Vis: {liveVisibilityPercent}%</span>
+                </>
+              )}
             </div>
           </div>
 
@@ -466,12 +868,12 @@ export const DatasetCollectionPage: React.FC = () => {
               className="absolute inset-0 w-full h-full object-cover pointer-events-none"
             />
 
-            {/* Live Recording Banner */}
             {isRecording && cameraState === 'active' && (
               <div className="absolute top-3 left-3 px-3 py-1.5 rounded-lg bg-rose-500/90 text-white text-xs font-semibold flex items-center gap-2 shadow-lg">
                 <Circle className="w-2.5 h-2.5 fill-white" />
                 <span className="font-mono tabular-nums">
-                  REC · {sessionSavedCount} saved
+                  REC SEQ · {capturedFrameCount}
+                  {targetFrameCount > 0 ? `/${targetFrameCount}` : ''} frames
                 </span>
               </div>
             )}
@@ -509,11 +911,11 @@ export const DatasetCollectionPage: React.FC = () => {
                       <Camera className="w-6 h-6 text-cyan-300" />
                     </div>
                     <p className="font-display text-lg font-semibold text-slate-100">
-                      Start Camera to Record Samples
+                      Start Camera to Record Sequences
                     </p>
                     <p className="text-sm text-slate-300">
-                      Uses the shared MediaPipe Hand Landmarker to capture 21 landmarks per hand
-                      for up to two hands.
+                      Reuses the shared MediaPipe Hand Landmarker to capture consecutive normalized
+                      x, y, z frames for up to two hands.
                     </p>
                   </div>
                 )}
@@ -526,7 +928,7 @@ export const DatasetCollectionPage: React.FC = () => {
                   <Hand className="w-4 h-4 text-cyan-300 shrink-0" />
                   <span>
                     {isRecording
-                      ? 'No hand detected — frame skipped to prevent empty samples'
+                      ? 'No hand detected — frame skipped to preserve sequence integrity'
                       : 'No hand detected — hold one or both hands in view'}
                   </span>
                 </div>
@@ -534,7 +936,6 @@ export const DatasetCollectionPage: React.FC = () => {
             )}
           </div>
 
-          {/* Live Canonical Hand Order Preview */}
           <div className="rounded-xl bg-[#071022]/85 border border-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
             <span className="text-slate-300">
               Canonical Order:{' '}
@@ -546,28 +947,68 @@ export const DatasetCollectionPage: React.FC = () => {
                     : 'Left → Right (tie-broken by wrist X)'}
               </span>
             </span>
-            <span className="text-slate-400">Raw un-mirrored MediaPipe coordinates [0..1]</span>
+            <span className="text-slate-400">
+              Stores raw [0..1] & wrist-normalized (x, y, z)
+            </span>
           </div>
         </div>
 
-        {/* Right: Label Selector & Recording Controls */}
-        <div className="lg:col-span-5 glass-panel rounded-2xl p-5 space-y-5">
+        {/* Right: Sequence Recording Configuration */}
+        <div className="lg:col-span-5 glass-panel rounded-2xl p-5 space-y-4">
           <div className="space-y-1">
             <h2 className="font-display text-lg font-semibold text-slate-100">
-              Recording Configuration
+              Sequence Capture Settings
             </h2>
             <p className="text-xs text-slate-400">
-              Choose or edit a working sign label before recording samples.
+              Assign a working sign label and pseudonymous signer ID for signer-independent splits.
             </p>
           </div>
 
+          {/* Signer ID & Sign Label */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label htmlFor="signer-id-input" className="block text-xs font-medium text-slate-200">
+                Signer ID (Pseudonymous)
+              </label>
+              <input
+                id="signer-id-input"
+                type="text"
+                maxLength={MAX_SIGNER_ID_LENGTH}
+                value={signerId}
+                disabled={isRecording}
+                onChange={(e) => setSignerId(e.target.value)}
+                placeholder="signer_01"
+                className="w-full px-3 py-2 rounded-xl bg-[#050C1B] border border-slate-700/80 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="target-frames-select" className="block text-xs font-medium text-slate-200">
+                Sequence Length
+              </label>
+              <select
+                id="target-frames-select"
+                value={targetFrameCount}
+                disabled={isRecording}
+                onChange={(e) => setTargetFrameCount(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-xl bg-[#050C1B] border border-slate-700/80 text-xs text-slate-100 font-mono tabular-nums focus:border-cyan-400 focus:outline-none disabled:opacity-60"
+              >
+                {SEQUENCE_TARGET_FRAMES.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
           {/* Editable Sign-Label Selector */}
-          <div className="space-y-2.5">
+          <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor="working-label-input" className="text-xs font-medium text-slate-200">
                 Editable Working Sign Label
               </label>
-              <span className="text-xs text-amber-300">Unverified Draft</span>
+              <span className="text-xs text-amber-300">Unverified Working Tag</span>
             </div>
 
             <input
@@ -581,35 +1022,32 @@ export const DatasetCollectionPage: React.FC = () => {
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#050C1B] border border-slate-700/80 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none disabled:opacity-60"
             />
 
-            <div className="space-y-1.5">
-              <span className="block text-xs text-slate-400">Quick-select working labels:</span>
-              <div className="flex flex-wrap gap-1.5">
-                {suggestedLabels.slice(0, 10).map((labelName) => {
-                  const isSelected = workingLabel.trim() === labelName;
-                  return (
-                    <button
-                      key={labelName}
-                      type="button"
-                      disabled={isRecording}
-                      onClick={() => setWorkingLabel(labelName)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                        isSelected
-                          ? 'bg-cyan-400 text-slate-950 font-semibold'
-                          : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100'
-                      }`}
-                    >
-                      {labelName}
-                    </button>
-                  );
-                })}
-              </div>
+            <div className="flex flex-wrap gap-1.5">
+              {suggestedLabels.slice(0, 10).map((labelName) => {
+                const isSelected = workingLabel.trim() === labelName;
+                return (
+                  <button
+                    key={labelName}
+                    type="button"
+                    disabled={isRecording}
+                    onClick={() => setWorkingLabel(labelName)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                      isSelected
+                        ? 'bg-cyan-400 text-slate-950 font-semibold'
+                        : 'bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100'
+                    }`}
+                  >
+                    {labelName}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Capture Interval Selector */}
-          <div className="space-y-1.5">
+          {/* Capture Frame Rate */}
+          <div className="space-y-1">
             <label htmlFor="capture-interval" className="block text-xs font-medium text-slate-200">
-              Continuous Capture Interval
+              Frame Sampling Interval
             </label>
             <select
               id="capture-interval"
@@ -626,7 +1064,7 @@ export const DatasetCollectionPage: React.FC = () => {
             </select>
           </div>
 
-          {/* Recording Action Buttons */}
+          {/* Recording Buttons */}
           <div className="space-y-2.5 pt-1">
             <div className="flex items-center gap-2.5">
               {isRecording ? (
@@ -636,24 +1074,34 @@ export const DatasetCollectionPage: React.FC = () => {
                   className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-rose-500 text-white hover:bg-rose-400 transition-colors cursor-pointer"
                 >
                   <Square className="w-4 h-4 fill-white" />
-                  <span>Stop Recording</span>
+                  <span>Stop & Save Sequence</span>
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={handleStartRecording}
-                  disabled={cameraState !== 'active' || !workingLabel.trim()}
+                  disabled={
+                    !consentState.consentAccepted ||
+                    cameraState !== 'active' ||
+                    !workingLabel.trim() ||
+                    !signerId.trim()
+                  }
                   className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold bg-cyan-400 text-slate-950 hover:bg-cyan-300 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                 >
                   <Circle className="w-4 h-4 fill-slate-950" />
-                  <span>Start Recording</span>
+                  <span>Start Sequence Recording</span>
                 </button>
               )}
 
               <button
                 type="button"
-                onClick={handleCaptureSingleSample}
-                disabled={isRecording || cameraState !== 'active' || detectedHands.length === 0}
+                onClick={handleCaptureSnapshot}
+                disabled={
+                  isRecording ||
+                  !consentState.consentAccepted ||
+                  cameraState !== 'active' ||
+                  detectedHands.length === 0
+                }
                 className="px-4 py-2.5 rounded-xl text-xs font-semibold border border-cyan-400/30 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
               >
                 Snapshot
@@ -668,12 +1116,12 @@ export const DatasetCollectionPage: React.FC = () => {
             )}
           </div>
 
-          {/* Current Recording Telemetry */}
+          {/* Live Capture Telemetry */}
           <div className="grid grid-cols-3 gap-2.5 pt-2 border-t border-slate-800 text-center">
             <div className="rounded-xl bg-[#050C1B] border border-slate-800/80 p-2.5">
-              <span className="block text-xs text-slate-400">Saved Burst</span>
+              <span className="block text-xs text-slate-400">Active Frames</span>
               <span className="font-mono tabular-nums text-base font-semibold text-cyan-300">
-                {sessionSavedCount}
+                {capturedFrameCount}
               </span>
             </div>
             <div className="rounded-xl bg-[#050C1B] border border-slate-800/80 p-2.5">
@@ -683,37 +1131,41 @@ export const DatasetCollectionPage: React.FC = () => {
               </span>
             </div>
             <div className="rounded-xl bg-[#050C1B] border border-slate-800/80 p-2.5">
-              <span className="block text-xs text-slate-400">Rejected</span>
+              <span className="block text-xs text-slate-400">Duplicates Flagged</span>
               <span className="font-mono tabular-nums text-base font-semibold text-amber-300">
-                {validationRejectedCount}
+                {datasetStats.duplicateSequences}
               </span>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Dataset Dashboard */}
+      {/* Dataset Dashboard, Statistics & Class Balance */}
       <div className="glass-panel rounded-2xl p-5 sm:p-6 space-y-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <Database className="w-5 h-5 text-cyan-300" />
             <div>
               <h2 className="font-display text-xl font-semibold text-slate-50">
-                Local IndexedDB Dataset Dashboard
+                Local IndexedDB Dataset Statistics & Verification
               </h2>
-              <p className="text-xs text-slate-400">
-                Persisted locally in IndexedDB ({samples.length} validated samples across{' '}
-                {labelSummaries.length} working labels)
+              <p className="text-xs text-slate-400 font-mono tabular-nums">
+                {datasetStats.totalSequences} sequences · {datasetStats.totalFrames} frames ·{' '}
+                {datasetStats.uniqueSigners} signer(s) ·{' '}
+                {datasetStats.imbalanceRatio !== null
+                  ? `Imbalance ${datasetStats.imbalanceRatio}x`
+                  : 'Single or empty class'}
               </p>
             </div>
           </div>
 
-          {/* Export & Clear Actions */}
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              disabled={samples.length === 0}
-              onClick={() => exportSamplesAsJson(samples)}
+              disabled={sequences.length === 0}
+              onClick={() =>
+                exportSequencesAsJson(sequences, { anonymize: consentState.anonymizeExports })
+              }
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-cyan-400/30 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
             >
               <FileJson className="w-3.5 h-3.5" />
@@ -722,8 +1174,10 @@ export const DatasetCollectionPage: React.FC = () => {
 
             <button
               type="button"
-              disabled={samples.length === 0}
-              onClick={() => exportSamplesAsCsv(samples)}
+              disabled={sequences.length === 0}
+              onClick={() =>
+                exportSequencesAsCsv(sequences, { anonymize: consentState.anonymizeExports })
+              }
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-cyan-400/30 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -732,8 +1186,8 @@ export const DatasetCollectionPage: React.FC = () => {
 
             <button
               type="button"
-              disabled={samples.length === 0 || isRecording}
-              onClick={() => setPendingConfirm({ type: 'clear-all', count: samples.length })}
+              disabled={sequences.length === 0 || isRecording}
+              onClick={() => setPendingConfirm({ type: 'clear-all', count: sequences.length })}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-rose-400/30 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" />
@@ -742,70 +1196,117 @@ export const DatasetCollectionPage: React.FC = () => {
           </div>
         </div>
 
-        {/* Summary KPIs */}
+        {/* KPI Cards */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-4">
-            <span className="text-xs text-slate-400 block">Total Samples</span>
+            <span className="text-xs text-slate-400 block">Total Sequences</span>
             <span className="font-display text-2xl font-semibold text-slate-50 font-mono tabular-nums mt-1 block">
-              {samples.length}
+              {datasetStats.totalSequences}
             </span>
           </div>
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-4">
-            <span className="text-xs text-slate-400 block">Working Labels</span>
-            <span className="font-display text-2xl font-semibold text-cyan-300 font-mono tabular-nums mt-1 block">
-              {labelSummaries.length}
+            <span className="text-xs text-slate-400 block">Verified Sequences</span>
+            <span className="font-display text-2xl font-semibold text-emerald-300 font-mono tabular-nums mt-1 block">
+              {datasetStats.verifiedSequences}
             </span>
           </div>
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-4">
-            <span className="text-xs text-slate-400 block">One-Hand Samples</span>
-            <span className="font-display text-2xl font-semibold text-slate-100 font-mono tabular-nums mt-1 block">
-              {oneHandTotal}
+            <span className="text-xs text-slate-400 block">High / Med / Low Quality</span>
+            <span className="font-display text-xl font-semibold text-cyan-300 font-mono tabular-nums mt-1.5 block">
+              {datasetStats.highQualityCount} / {datasetStats.mediumQualityCount} /{' '}
+              {datasetStats.lowQualityCount}
             </span>
           </div>
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-4">
-            <span className="text-xs text-slate-400 block">Two-Hand Samples</span>
-            <span className="font-display text-2xl font-semibold text-slate-100 font-mono tabular-nums mt-1 block">
-              {twoHandTotal}
+            <span className="text-xs text-slate-400 block">1H / 2H / Mixed</span>
+            <span className="font-display text-xl font-semibold text-slate-100 font-mono tabular-nums mt-1.5 block">
+              {datasetStats.oneHandSequences} / {datasetStats.twoHandSequences} /{' '}
+              {datasetStats.mixedHandSequences}
             </span>
           </div>
         </div>
 
-        {/* Sample Counts per Label */}
+        {/* Class Balance Bar Section */}
+        {datasetStats.classBalance.length > 0 && (
+          <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <BarChart3 className="w-4 h-4 text-cyan-300" />
+                <h3 className="font-display text-sm font-semibold text-slate-100">
+                  Class Balance & Verification Coverage
+                </h3>
+              </div>
+              <span className="text-xs text-slate-400">
+                Target 5+ sequences per label before training
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              {datasetStats.classBalance.map((item) => (
+                <div key={item.label} className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-200">{item.label}</span>
+                    <span className="font-mono tabular-nums text-slate-300">
+                      {item.sequenceCount} seq ({item.verifiedCount} verified · {item.sharePercent}
+                      %)
+                      {item.status === 'critical-low' && ' · Low (<5)'}
+                      {item.status === 'under-represented' && ' · Under-represented'}
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className={`h-full transition-all duration-200 ${
+                        item.status === 'critical-low'
+                          ? 'bg-amber-400'
+                          : item.status === 'under-represented'
+                            ? 'bg-cyan-500'
+                            : 'bg-cyan-300'
+                      }`}
+                      style={{ width: `${Math.max(4, item.sharePercent)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Table & Sequence Browser */}
         {isLoadingDataset ? (
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-8 text-center text-sm text-slate-400">
-            Loading local IndexedDB dataset...
+            Loading local IndexedDB sequence dataset...
           </div>
         ) : labelSummaries.length === 0 ? (
           <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-8 text-center space-y-2">
-            <p className="text-sm font-medium text-slate-200">No landmark samples collected yet</p>
+            <p className="text-sm font-medium text-slate-200">No sequences collected yet</p>
             <p className="text-xs text-slate-400 max-w-md mx-auto">
-              Start the camera, pick or type an editable working sign label, and click Start
-              Recording or Snapshot to store validated samples in IndexedDB.
+              Accept consent above, start the camera, choose a working label and signer ID, and
+              click Start Sequence Recording.
             </p>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Label Breakdown Table (6 cols) */}
+            {/* Label Breakdown */}
             <div className="lg:col-span-6 space-y-3">
               <h3 className="font-display text-base font-semibold text-slate-100">
-                Sample Counts by Working Label
+                Working Labels Summary
               </h3>
-              <div className="rounded-xl border border-slate-800 bg-[#050C1B] overflow-hidden">
+              <div className="rounded-xl border border-slate-800 bg-[#050C1B] overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead>
                     <tr className="border-b border-slate-800 text-slate-400">
-                      <th className="py-2.5 px-3.5 font-medium">Working Label</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">Total</th>
-                      <th className="py-2.5 px-2.5 font-medium text-right">1H / 2H</th>
-                      <th className="py-2.5 px-3.5 font-medium text-right">Actions</th>
+                      <th className="py-2.5 px-3 font-medium">Label</th>
+                      <th className="py-2.5 px-2 font-medium text-right">Seq / Frm</th>
+                      <th className="py-2.5 px-2 font-medium text-right">Verified</th>
+                      <th className="py-2.5 px-3 font-medium text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
                     {labelSummaries.map((summary) => {
-                      const labelSamples = samples.filter((s) => s.label === summary.label);
+                      const labelSeqs = sequences.filter((s) => s.label === summary.label);
                       return (
                         <tr key={summary.label} className="hover:bg-slate-900/50 transition-colors">
-                          <td className="py-2.5 px-3.5">
+                          <td className="py-2.5 px-3">
                             <button
                               type="button"
                               onClick={() => setLabelFilter(summary.label)}
@@ -814,14 +1315,14 @@ export const DatasetCollectionPage: React.FC = () => {
                               {summary.label}
                             </button>
                           </td>
-                          <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-cyan-300 font-semibold">
-                            {summary.totalCount}
+                          <td className="py-2.5 px-2 text-right font-mono tabular-nums text-cyan-300">
+                            {summary.totalCount} / {summary.totalFrames}
                           </td>
-                          <td className="py-2.5 px-2.5 text-right font-mono tabular-nums text-slate-300">
-                            {summary.oneHandCount} / {summary.twoHandCount}
+                          <td className="py-2.5 px-2 text-right font-mono tabular-nums text-emerald-300">
+                            {summary.verifiedCount}/{summary.totalCount}
                           </td>
-                          <td className="py-2.5 px-3.5 text-right">
-                            <div className="inline-flex items-center gap-1.5">
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
                                 disabled={isRecording}
@@ -833,8 +1334,22 @@ export const DatasetCollectionPage: React.FC = () => {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => exportSamplesAsJson(labelSamples, summary.label)}
-                                title={`Export ${summary.label} as JSON`}
+                                disabled={isRecording}
+                                onClick={() => void handleBulkVerifyLabel(summary.label, 'verified')}
+                                title={`Mark all ${summary.label} sequences as verified`}
+                                className="p-1.5 rounded bg-emerald-500/15 hover:bg-emerald-500/30 text-emerald-300 disabled:opacity-40 cursor-pointer"
+                              >
+                                <UserCheck className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  exportSequencesAsJson(labelSeqs, {
+                                    labelFilter: summary.label,
+                                    anonymize: consentState.anonymizeExports,
+                                  })
+                                }
+                                title={`Export ${summary.label} sequences as JSON`}
                                 className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 cursor-pointer"
                               >
                                 <Download className="w-3.5 h-3.5" />
@@ -849,7 +1364,7 @@ export const DatasetCollectionPage: React.FC = () => {
                                     count: summary.totalCount,
                                   })
                                 }
-                                title={`Delete all samples for ${summary.label}`}
+                                title={`Delete all sequences for ${summary.label}`}
                                 className="p-1.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-rose-300 disabled:opacity-40 cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -864,56 +1379,85 @@ export const DatasetCollectionPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Individual Sample Browser (6 cols) */}
+            {/* Individual Sequence Browser */}
             <div className="lg:col-span-6 space-y-3">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="font-display text-base font-semibold text-slate-100">
-                  Recorded Samples
+                  Recorded Sequences
                 </h3>
-                <select
-                  aria-label="Filter samples by label"
-                  value={labelFilter}
-                  onChange={(e) => setLabelFilter(e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg bg-[#050C1B] border border-slate-700/80 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
-                >
-                  <option value="ALL">All Labels ({samples.length})</option>
-                  {labelSummaries.map((item) => (
-                    <option key={item.label} value={item.label}>
-                      {item.label} ({item.totalCount})
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center gap-2">
+                  <select
+                    aria-label="Filter sequences by verification status"
+                    value={verificationFilter}
+                    onChange={(e) =>
+                      setVerificationFilter(e.target.value as 'ALL' | VerificationStatus)
+                    }
+                    className="px-2.5 py-1.5 rounded-lg bg-[#050C1B] border border-slate-700/80 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="ALL">All Status</option>
+                    <option value="verified">Verified</option>
+                    <option value="needs_review">Needs Review</option>
+                    <option value="unverified">Unverified</option>
+                  </select>
+
+                  <select
+                    aria-label="Filter sequences by label"
+                    value={labelFilter}
+                    onChange={(e) => setLabelFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#050C1B] border border-slate-700/80 text-xs text-slate-200 focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value="ALL">All Labels ({sequences.length})</option>
+                    {labelSummaries.map((item) => (
+                      <option key={item.label} value={item.label}>
+                        {item.label} ({item.totalCount})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <ul className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                {filteredSamples.slice(0, 60).map((sample) => (
+                {filteredSequences.slice(0, 60).map((seq) => (
                   <li
-                    key={sample.id}
+                    key={seq.id}
                     className="rounded-xl bg-[#050C1B] border border-slate-800/90 px-3.5 py-2.5 flex items-center justify-between gap-3"
                   >
                     <div className="min-w-0 space-y-0.5">
-                      <p className="text-xs font-semibold text-slate-100 truncate">
-                        {sample.label}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
-                        <span>{sample.handCount}H ({sample.handednessOrder})</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          {new Date(sample.timestamp).toLocaleTimeString([], {
-                            hour: '2-digit',
-                            minute: '2-digit',
-                            second: '2-digit',
-                          })}
+                      <div className="flex items-center gap-2">
+                        <p className="text-xs font-semibold text-slate-100 truncate">{seq.label}</p>
+                        <span
+                          className={`text-[11px] font-medium ${
+                            seq.verificationStatus === 'verified'
+                              ? 'text-emerald-300'
+                              : seq.verificationStatus === 'needs_review'
+                                ? 'text-amber-300'
+                                : 'text-slate-400'
+                          }`}
+                        >
+                          · {seq.verificationStatus.replace('_', ' ')}
                         </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400 font-mono tabular-nums">
+                        <span>{seq.frameCount}f</span>
                         <span aria-hidden="true">·</span>
-                        <span>{sample.sessionId}</span>
+                        <span>{seq.dominantHandednessOrder}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>Q:{seq.quality.grade}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{seq.signerId}</span>
+                        {seq.duplicateOfId && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="text-amber-300">Near-dup</span>
+                          </>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        onClick={() => setPreviewSample(sample)}
+                        onClick={() => setPreviewSequence(seq)}
                         className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-cyan-400/10 border border-cyan-400/25 text-cyan-200 hover:bg-cyan-400/20 transition-colors cursor-pointer"
                       >
                         Preview
@@ -921,8 +1465,10 @@ export const DatasetCollectionPage: React.FC = () => {
                       <button
                         type="button"
                         disabled={isRecording}
-                        onClick={() => setPendingConfirm({ type: 'delete-sample', sample })}
-                        aria-label={`Delete sample ${sample.id}`}
+                        onClick={() =>
+                          setPendingConfirm({ type: 'delete-sequence', sequence: seq })
+                        }
+                        aria-label={`Delete sequence ${seq.id}`}
                         className="p-1.5 rounded-lg border border-slate-700/80 text-rose-300 hover:bg-rose-500/20 disabled:opacity-40 transition-colors cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -931,22 +1477,19 @@ export const DatasetCollectionPage: React.FC = () => {
                   </li>
                 ))}
               </ul>
-              {filteredSamples.length > 60 && (
-                <p className="text-xs text-slate-400">
-                  Showing most recent 60 of {filteredSamples.length} samples. Export JSON or CSV to
-                  inspect all records.
-                </p>
-              )}
             </div>
           </div>
         )}
       </div>
 
-      {/* Preview Modal */}
-      <SamplePreviewModal
-        sample={previewSample}
-        onClose={() => setPreviewSample(null)}
-        onRequestDelete={(sample) => setPendingConfirm({ type: 'delete-sample', sample })}
+      {/* Sequence Preview & Verification Modal */}
+      <SequencePreviewModal
+        sequence={previewSequence}
+        onClose={() => setPreviewSequence(null)}
+        onUpdateVerification={handleUpdateSequenceVerification}
+        onRequestDelete={(sequence) =>
+          setPendingConfirm({ type: 'delete-sequence', sequence })
+        }
       />
 
       {/* Confirmation Modal */}

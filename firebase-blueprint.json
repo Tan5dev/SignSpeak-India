@@ -1,0 +1,293 @@
+{
+  "entities": {
+    "ContributorPrivateProfile": {
+      "title": "Contributor Private Profile",
+      "description": "PII-isolated contributor profile storing email, preferred signer alias, and dataset consent metadata. Accessible strictly to the owning authenticated user or admins.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the contributor.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email kept private inside the contributor private subcollection.",
+          "maxLength": 200
+        },
+        "preferredSignerId": {
+          "type": "string",
+          "description": "Pseudonymous signer tag (e.g., signer_01) used for signer-independent ML splits.",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "consentAccepted": {
+          "type": "boolean",
+          "description": "Whether the contributor accepted landmark-only collection terms."
+        },
+        "consentTimestamp": {
+          "type": "number",
+          "description": "Unix epoch milliseconds when consent was recorded."
+        },
+        "createdAt": {
+          "type": "object",
+          "description": "Server timestamp of initial profile creation."
+        },
+        "updatedAt": {
+          "type": "object",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "uid",
+        "preferredSignerId",
+        "consentAccepted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LandmarkSequenceDoc": {
+      "title": "ISL Landmark Sequence",
+      "description": "Sanitized multi-frame MediaPipe hand landmark sequence synced from IndexedDB. Strictly excludes raw webcam imagery and personal identifiers.",
+      "type": "object",
+      "properties": {
+        "sequenceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "signerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "verificationStatus": {
+          "type": "string",
+          "enum": ["unverified", "needs_review", "verified"]
+        },
+        "captureMode": {
+          "type": "string",
+          "enum": ["sequence", "snapshot"]
+        },
+        "frameCount": {
+          "type": "integer"
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "handCountMode": {
+          "type": "string",
+          "enum": ["one-hand", "two-hand", "mixed"]
+        },
+        "dominantHandednessOrder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "startedAt": {
+          "type": "number"
+        },
+        "endedAt": {
+          "type": "number"
+        },
+        "isoTimestamp": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "duplicateOfId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "isAnonymizedResearch": {
+          "type": "boolean"
+        },
+        "qualityGrade": {
+          "type": "string",
+          "enum": ["high", "medium", "low"]
+        },
+        "qualityCompleteness": {
+          "type": "number"
+        },
+        "qualityVisibility": {
+          "type": "number"
+        },
+        "qualityStability": {
+          "type": "number"
+        },
+        "frames": {
+          "type": "array",
+          "description": "Bounded list of consecutive 21-point dual-hand landmark frames."
+        },
+        "verifiedBy": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "verifiedAt": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "sequenceId",
+        "ownerUid",
+        "signerId",
+        "sessionId",
+        "label",
+        "verificationStatus",
+        "captureMode",
+        "frameCount",
+        "durationMs",
+        "handCountMode",
+        "dominantHandednessOrder",
+        "startedAt",
+        "endedAt",
+        "isoTimestamp",
+        "contentHash",
+        "isAnonymizedResearch",
+        "qualityGrade",
+        "qualityCompleteness",
+        "qualityVisibility",
+        "qualityStability",
+        "frames",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SequenceHashLock": {
+      "title": "Sequence Deduplication Lock",
+      "description": "Atomic deduplication marker preventing duplicate landmark sequence uploads for the same contributor and content hash.",
+      "type": "object",
+      "properties": {
+        "hashDocId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "sequenceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "object"
+        }
+      },
+      "required": ["hashDocId", "ownerUid", "sequenceId", "contentHash", "createdAt"]
+    },
+    "ResearchContributorStat": {
+      "title": "Anonymized Contributor Research Stats",
+      "description": "Non-PII aggregate contributor metrics (sequence counts and verification counts) for the Research Dashboard.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "signerAlias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "sequenceCount": {
+          "type": "integer"
+        },
+        "verifiedCount": {
+          "type": "integer"
+        },
+        "isPublicResearchStat": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "object"
+        },
+        "updatedAt": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "ownerUid",
+        "signerAlias",
+        "sequenceCount",
+        "verifiedCount",
+        "isPublicResearchStat",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRole": {
+      "title": "Admin Role Marker",
+      "description": "Read-only server-managed admin privilege document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        }
+      },
+      "required": ["uid"]
+    }
+  },
+  "firestore": {
+    "/contributors/{uid}/private/{profileId}": {
+      "schema": { "$ref": "#/entities/ContributorPrivateProfile" },
+      "description": "Private PII-isolated contributor settings and consent record."
+    },
+    "/sequences/{sequenceId}": {
+      "schema": { "$ref": "#/entities/LandmarkSequenceDoc" },
+      "description": "Synchronized hand landmark sequences without video frames or PII."
+    },
+    "/sequenceHashes/{hashDocId}": {
+      "schema": { "$ref": "#/entities/SequenceHashLock" },
+      "description": "Deduplication lock documents paired atomically with sequence creation."
+    },
+    "/contributorStats/{uid}": {
+      "schema": { "$ref": "#/entities/ResearchContributorStat" },
+      "description": "Non-PII contributor summary counters displayed on the Research Dashboard."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Privileged reviewer/admin lookup collection."
+    }
+  }
+}

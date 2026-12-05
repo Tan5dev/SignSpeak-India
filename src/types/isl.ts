@@ -1,4 +1,11 @@
-export type PageId = 'home' | 'translator' | 'dataset' | 'library' | 'about' | 'team';
+export type PageId =
+  | 'home'
+  | 'translator'
+  | 'dataset'
+  | 'research'
+  | 'library'
+  | 'about'
+  | 'team';
 
 export interface HandLandmarkPoint {
   x: number;
@@ -25,14 +32,19 @@ export type RecognitionStatus =
   | 'initializing'
   | 'no_hand'
   | 'landmarks_no_model'
+  | 'unknown_sign'
   | 'recognized'
   | 'error';
 
 export interface RecognitionOutput {
-  status: 'recognized' | 'model_not_connected' | 'insufficient_data';
+  status: 'recognized' | 'model_not_connected' | 'insufficient_data' | 'unknown_sign';
   recognizedText: string | null;
   confidence: number | null;
   modelName: string | null;
+  modelVersion?: string;
+  inferenceLatencyMs?: number;
+  isNewStabilizedEvent?: boolean;
+  alternatives?: Array<{ label: string; confidence: number }>;
   message: string;
   timestamp: number;
 }

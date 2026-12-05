@@ -53,6 +53,13 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
             </button>
             <button
               type="button"
+              onClick={() => handleLink('research')}
+              className="text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
+            >
+              Research Dashboard
+            </button>
+            <button
+              type="button"
               onClick={() => handleLink('library')}
               className="text-slate-300 hover:text-cyan-300 transition-colors cursor-pointer"
             >

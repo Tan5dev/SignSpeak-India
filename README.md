@@ -1,121 +1,77 @@
 # SignSpeak India
 
-**SignSpeak India** is an accessibility-focused Indian Sign Language (ISL) communication assistant built with React, TypeScript, Tailwind CSS, MediaPipe Tasks Vision, and the browser Web Speech API.
+**SignSpeak India** is a research-oriented Indian Sign Language (ISL) communication and dataset platform built with React, TypeScript, Tailwind CSS, MediaPipe Tasks Vision, TensorFlow.js, Firebase Firestore/Authentication, Web Speech API, and a companion Python ML training pipeline (`ml_pipeline/`).
 
-All webcam capture and 21-point dual-hand landmark detection run strictly inside the user's browser—no camera frames are sent to external servers or language models.
-
----
-
-## Key Capabilities
-
-- **Live Translator Workspace**:
-  - Browser webcam integration with graceful permission handling and clear error guidance.
-  - Real-time MediaPipe `HandLandmarker` tracking up to **2 hands** (42 3D landmarks) with anatomical skeleton visualization on an aligned `<canvas>` overlay.
-  - Honest recognition status indicators (displays `Landmarks detected – recognition model not connected` whenever hands are tracked without a trained ISL classifier).
-  - Clear Text control, confidence indicator (`tabular-nums`), and timestamped Translation History.
-- **Modular Machine Learning Interface (`ISLGestureRecognizer.ts`)**:
-  - Clean `ISLRecognitionModel` TypeScript interface with temporal sequence buffering (`sequenceWindowSize`) for plugging in custom TensorFlow.js, ONNX Runtime Web, or MediaPipe `.task` ISL models.
-  - Intentionally never guesses or invents sign labels from raw hand landmarks.
-- **Decoupled English Text-to-Speech (`SpeechService.ts`)**:
-  - Uses `window.speechSynthesis` independently from recognition, prioritizing `en-IN` voices with selectable voice and speech rate.
-- **Additional Pages**:
-  - **Home**: Overview, privacy-first pipeline, and quick launch.
-  - **Live Translator**: Interactive camera, landmark canvas, recognition readout, TTS, and history.
-  - **ISL Learning Library**: Searchable and filterable guide to foundational ISL greetings, essential phrases, and two-handed alphabet shapes with spoken English previews.
-  - **About the Project**: Accessibility mission, local browser architecture, and custom ML integration steps.
-  - **Team**: Contributors and focus areas.
+All webcam frames and 21-point dual-hand landmark extraction remain strictly inside the browser—no camera imagery is ever uploaded or sent to generative models.
 
 ---
 
-## Project Structure
+## Core Architecture
 
-```text
-public/
-  mediapipe/
-    models/hand_landmarker.task   # Local MediaPipe Hand Landmarker model
-    wasm/                         # Local MediaPipe WASM runtime files
-src/
-  components/
-    BrandMark.tsx
-    Footer.tsx
-    Navbar.tsx
-    SignPostureGraphic.tsx
-  data/
-    islLibraryData.ts
-  pages/
-    AboutPage.tsx
-    HomePage.tsx
-    LearningLibraryPage.tsx
-    LiveTranslatorPage.tsx
-    TeamPage.tsx
-  services/
-    recognition/
-      ISLGestureRecognizer.ts     # Custom ISL ML model interface & engine
-    speech/
-      SpeechService.ts            # Decoupled browser SpeechSynthesis wrapper
-    vision/
-      HandTrackerService.ts       # MediaPipe Tasks Vision HandLandmarker wrapper
-  types/
-    isl.ts
-  App.tsx
-  index.css
-  main.tsx
+1. **Browser Hand Tracking (`src/services/vision/HandTrackerService.ts` & `src/hooks/useHandTrackingCamera.ts`)**:
+   - Captures up to **2 hands** (42 3D landmarks) locally via MediaPipe `HandLandmarker` (`public/mediapipe/`).
+   - Shared across both **Live Translator** and **Dataset Collection** pages.
+2. **Sequence Dataset Infrastructure (`src/pages/DatasetCollectionPage.tsx` & `src/services/dataset/`)**:
+   - Captures multi-frame gesture sequences (`signspeak-isl-sequence-dataset-v2`) with deterministic wrist-centered, palm-scale normalization (`LandmarkNormalizer.ts`, 128-dim canonical vectors), handedness ordering, viewport visibility metrics, near-duplicate detection, quality grading, and verification status (`unverified`, `needs_review`, `verified`).
+   - Persists locally offline inside IndexedDB (`signspeak_india_dataset_db` v2) with JSON & CSV export and anonymization/consent controls.
+3. **Firebase Firestore & Auth Sync (`src/services/firebase/`, `firebase-blueprint.json`, `firestore.rules`)**:
+   - Optional Google Authentication (`signInWithPopup`) with offline-first capture preserved.
+   - Atomic batch uploads pairing `/sequences/{sequenceId}` with `/sequenceHashes/{uid}_{contentHash}` deduplication locks.
+   - Strict PII isolation (`/contributors/{uid}/private/info`) and non-PII research contributor counters (`/contributorStats/{uid}`).
+4. **Separate Python ML Pipeline (`ml_pipeline/`)**:
+   - Preprocessing parity with `LandmarkNormalizer.ts` (`128`-dim features + sequence padding/masking + signer-independent `GroupShuffleSplit`).
+   - Scikit-learn static baseline (`train_static_baseline.py`), TensorFlow/Keras `static_mlp`, `lstm`, and `gru` training (`train_temporal_model.py`), TF.js export (`export_tfjs.py`), and evaluation (`evaluate.py`).
+5. **Live TensorFlow.js Integration & Continuous Architecture (`src/services/recognition/`)**:
+   - `TfjsISLModel.ts`: Loads exported TF.js bundles (`model.json`, `*.bin`, `tfjs_metadata.json`) directly in the browser.
+   - `ISLGestureRecognizer.ts`: Enforces confidence threshold rejection (`Unknown / Low Confidence`), temporal smoothing, cooldown suppression, and honest `"Landmarks detected – recognition model not connected"` state when no model is loaded.
+   - `ContinuousISLArchitecture.ts`: Experimental kinetic motion-energy boundary detector, gloss segmentation buffer, uncertainty entropy tracking, and non-manual feature (face/pose) interfaces.
+6. **Research Dashboard (`src/pages/ResearchDashboardPage.tsx`)**:
+   - Displays local/synced sample coverage, contributor breakdown, active model version & latency, and imported `evaluation_report.json` confusion matrices and per-class Precision/Recall/F1 metrics without synthetic or fabricated scores.
+
+---
+
+## Local Setup & Verification
+
+```bash
+npm install
+npm run lint     # tsc --noEmit
+npm run build    # Vite production build
+npx eslint firestore.rules
+```
+
+Development server:
+```bash
+npm run dev      # http://localhost:3000
 ```
 
 ---
 
-## Local Setup Instructions
+## Python ML Training, Evaluation & TF.js Export Workflow
 
-1. **Install dependencies**:
-   ```bash
-   npm install
-   ```
+See `ml_pipeline/README.md` for full flags:
 
-2. **Verify MediaPipe assets**:
-   Ensure `public/mediapipe/wasm/` contains the `@mediapipe/tasks-vision` WASM files and `public/mediapipe/models/hand_landmarker.task` is present (already bundled in `public/mediapipe/`). If updating `@mediapipe/tasks-vision`, copy `node_modules/@mediapipe/tasks-vision/wasm/*` into `public/mediapipe/wasm/`.
+```bash
+cd ml_pipeline
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
 
-3. **Start the development server**:
-   ```bash
-   npm run dev
-   ```
-   Open `http://localhost:3000` in a modern desktop or mobile browser (Chrome, Edge, Safari, or Firefox).
+# 1. Static baseline (Scikit-learn)
+python -m isl_ml.train_static_baseline --dataset export.json --algo rf --version v0.1.0-rf
 
-4. **Grant webcam permission**:
-   Navigate to **Live Translator** and click **Start Camera**. Note that browser webcam access requires `https://` or `localhost`.
+# 2. Temporal neural classifier (TensorFlow/Keras)
+python -m isl_ml.train_temporal_model --dataset export.json --arch lstm --epochs 60 --version v0.1.0-lstm --verified-only
 
-5. **Type-check & build for production**:
-   ```bash
-   npm run lint
-   npm run build
-   ```
+# 3. Evaluate & export report + confusion matrix
+python -m isl_ml.evaluate --version-dir artifacts/v0.1.0-lstm
+
+# 4. Export to TensorFlow.js bundle for browser inference
+python -m isl_ml.export_tfjs --version-dir artifacts/v0.1.0-lstm
+```
+
+Upload the resulting `tfjs_bundle/` files (`model.json`, `*.bin`, `tfjs_metadata.json`) in **Live Translator -> Load TF.js Model**, and load `evaluation_report.json` in **Research -> Load evaluation_report.json**.
 
 ---
 
-## Connecting a Custom ISL Machine Learning Model
-
-Implement the `ISLRecognitionModel` interface in `src/services/recognition/ISLGestureRecognizer.ts`:
-
-```ts
-import {
-  islRecognitionEngine,
-  type ISLRecognitionModel,
-} from './services/recognition/ISLGestureRecognizer';
-
-const customISLModel: ISLRecognitionModel = {
-  metadata: {
-    id: 'isl-lstm-v1',
-    name: 'Custom ISL Sequence Classifier',
-    version: '1.0.0',
-    supportedLabels: ['Namaste', 'Thank You', 'Help', 'Water'],
-    requiresSequence: true,
-    sequenceWindowSize: 16,
-  },
-  isReady: () => true,
-  predict: (hands, sequenceWindow) => {
-    // Run TensorFlow.js / ONNX inference over normalized landmarks
-    return { label: 'Namaste', confidence: 0.94 };
-  },
-};
-
-await islRecognitionEngine.registerModel(customISLModel);
-```
+## Scientific Scope & Limitations
+- No pre-trained ISL weights or accuracy metrics are claimed prior to collecting real labeled sequences and running the Python pipeline.
+- Isolated sign classification and continuous motion boundary segmentation do not constitute full ISL-to-English grammatical translation (which requires non-manual facial/posture markers and SOV linguistic modeling).

@@ -1,0 +1,7 @@
+# SignSpeak India — Python ML Pipeline Dependencies
+numpy>=1.26.0,<2.1.0
+pandas>=2.2.0
+scikit-learn>=1.4.0
+tensorflow>=2.15.0,<2.18.0
+tensorflowjs>=4.17.0
+joblib>=1.3.2

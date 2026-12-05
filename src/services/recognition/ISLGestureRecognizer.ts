@@ -20,13 +20,21 @@ export interface ISLModelPrediction {
   label: string;
   confidence: number; // Normalized 0.0 to 1.0
   alternatives?: Array<{ label: string; confidence: number }>;
+  latencyMs?: number;
+}
+
+export interface RecognitionStabilizerConfig {
+  confidenceThreshold: number; // Default 0.65
+  minTopMargin: number; // Default 0.12 (rejects ambiguous ties)
+  smoothingWindowSize: number; // Default 4 consecutive predictions
+  cooldownMs: number; // Default 2200 ms between duplicate emissions
 }
 
 /**
  * Contract that any future trained ISL machine learning model must implement.
  *
  * Integration examples:
- * - TensorFlow.js MLP / LSTM trained on 21-point (63-float) or 42-point (126-float) normalized hand landmarks
+ * - TensorFlow.js MLP / LSTM trained on canonical 128-float dual-hand normalized landmarks
  * - ONNX Runtime Web classifier exported from PyTorch
  * - Custom MediaPipe GestureRecognizer (.task) bundle
  */
@@ -66,15 +74,43 @@ export class UnconnectedISLModel implements ISLRecognitionModel {
 }
 
 /**
- * Modular recognition engine decoupling MediaPipe landmark extraction from ML inference.
+ * Modular recognition engine decoupling MediaPipe landmark extraction from ML inference,
+ * adding temporal buffering, unknown-sign rejection, prediction smoothing, and cooldown suppression.
  */
 export class ISLRecognitionEngine {
   private activeModel: ISLRecognitionModel;
   private frameBuffer: DetectedHand[][] = [];
-  private readonly maxBufferSize = 30;
+  private readonly maxBufferSize = 32;
+
+  private predictionHistory: Array<{ label: string; confidence: number }> = [];
+  private lastEmittedLabel: string | null = null;
+  private lastEmittedAt = 0;
+  private lastLatencyMs: number | null = null;
+
+  private config: RecognitionStabilizerConfig = {
+    confidenceThreshold: 0.65,
+    minTopMargin: 0.12,
+    smoothingWindowSize: 4,
+    cooldownMs: 2200,
+  };
 
   constructor(initialModel?: ISLRecognitionModel) {
     this.activeModel = initialModel ?? new UnconnectedISLModel();
+  }
+
+  public configure(partial: Partial<RecognitionStabilizerConfig>): void {
+    this.config = {
+      ...this.config,
+      ...partial,
+    };
+  }
+
+  public getConfig(): RecognitionStabilizerConfig {
+    return { ...this.config };
+  }
+
+  public getLastLatencyMs(): number | null {
+    return this.lastLatencyMs;
   }
 
   /**
@@ -85,7 +121,7 @@ export class ISLRecognitionEngine {
       this.activeModel.dispose();
     }
     this.activeModel = model;
-    this.frameBuffer = [];
+    this.clearBuffer();
     if (model.load && !model.isReady()) {
       await model.load();
     }
@@ -99,11 +135,15 @@ export class ISLRecognitionEngine {
       this.activeModel.dispose();
     }
     this.activeModel = new UnconnectedISLModel();
-    this.frameBuffer = [];
+    this.clearBuffer();
   }
 
   public getModelMetadata(): ISLModelMetadata {
     return this.activeModel.metadata;
+  }
+
+  public getActiveModel(): ISLRecognitionModel {
+    return this.activeModel;
   }
 
   public hasConnectedModel(): boolean {
@@ -112,6 +152,10 @@ export class ISLRecognitionEngine {
 
   public clearBuffer(): void {
     this.frameBuffer = [];
+    this.predictionHistory = [];
+    this.lastEmittedLabel = null;
+    this.lastEmittedAt = 0;
+    this.lastLatencyMs = null;
   }
 
   /**
@@ -123,11 +167,13 @@ export class ISLRecognitionEngine {
     const now = Date.now();
 
     if (hands.length === 0) {
+      this.predictionHistory = [];
       return {
         status: 'insufficient_data',
         recognizedText: null,
         confidence: null,
         modelName: this.hasConnectedModel() ? this.activeModel.metadata.name : null,
+        modelVersion: this.hasConnectedModel() ? this.activeModel.metadata.version : undefined,
         message: 'No hand detected',
         timestamp: now,
       };
@@ -156,29 +202,128 @@ export class ISLRecognitionEngine {
         recognizedText: null,
         confidence: null,
         modelName: this.activeModel.metadata.name,
+        modelVersion: this.activeModel.metadata.version,
         message: `Collecting gesture sequence (${this.frameBuffer.length}/${windowSize} frames)`,
         timestamp: now,
       };
     }
 
-    const prediction = await this.activeModel.predict(hands, this.frameBuffer);
+    let prediction: ISLModelPrediction | null = null;
+    try {
+      prediction = await this.activeModel.predict(hands, this.frameBuffer);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Inference failed';
+      return {
+        status: 'insufficient_data',
+        recognizedText: null,
+        confidence: null,
+        modelName: this.activeModel.metadata.name,
+        modelVersion: this.activeModel.metadata.version,
+        message: `Model inference error: ${msg}`,
+        timestamp: now,
+      };
+    }
+
     if (!prediction) {
       return {
         status: 'insufficient_data',
         recognizedText: null,
         confidence: null,
         modelName: this.activeModel.metadata.name,
+        modelVersion: this.activeModel.metadata.version,
         message: 'Hand landmarks detected – awaiting stable sign classification',
         timestamp: now,
       };
     }
 
+    if (typeof prediction.latencyMs === 'number') {
+      this.lastLatencyMs = prediction.latencyMs;
+    }
+
+    const clampedConf = Math.max(0, Math.min(1, prediction.confidence));
+    const secondConf = prediction.alternatives?.[0]?.confidence ?? 0;
+    const margin = clampedConf - secondConf;
+
+    // Unknown-sign / low-confidence rejection gate
+    if (
+      clampedConf < this.config.confidenceThreshold ||
+      (prediction.alternatives && prediction.alternatives.length > 0 && margin < this.config.minTopMargin)
+    ) {
+      this.predictionHistory = [];
+      return {
+        status: 'unknown_sign',
+        recognizedText: null,
+        confidence: clampedConf,
+        modelName: this.activeModel.metadata.name,
+        modelVersion: this.activeModel.metadata.version,
+        inferenceLatencyMs: prediction.latencyMs,
+        alternatives: prediction.alternatives,
+        message: `Unknown or ambiguous gesture rejected (${(clampedConf * 100).toFixed(0)}% < ${(this.config.confidenceThreshold * 100).toFixed(0)}% threshold)`,
+        timestamp: now,
+      };
+    }
+
+    // Temporal prediction smoothing over recent accepted frames
+    this.predictionHistory.push({ label: prediction.label, confidence: clampedConf });
+    if (this.predictionHistory.length > this.config.smoothingWindowSize) {
+      this.predictionHistory.shift();
+    }
+
+    const voteCounts = new Map<string, { count: number; confSum: number }>();
+    for (const item of this.predictionHistory) {
+      const entry = voteCounts.get(item.label) ?? { count: 0, confSum: 0 };
+      entry.count += 1;
+      entry.confSum += item.confidence;
+      voteCounts.set(item.label, entry);
+    }
+
+    let winningLabel = prediction.label;
+    let maxVotes = 0;
+    let avgConf = clampedConf;
+    for (const [lbl, stats] of voteCounts.entries()) {
+      if (stats.count > maxVotes) {
+        maxVotes = stats.count;
+        winningLabel = lbl;
+        avgConf = stats.confSum / stats.count;
+      }
+    }
+
+    const requiredVotes = Math.min(2, this.config.smoothingWindowSize);
+    if (maxVotes < requiredVotes) {
+      return {
+        status: 'insufficient_data',
+        recognizedText: null,
+        confidence: avgConf,
+        modelName: this.activeModel.metadata.name,
+        modelVersion: this.activeModel.metadata.version,
+        inferenceLatencyMs: prediction.latencyMs,
+        message: `Stabilizing prediction (${maxVotes}/${requiredVotes})...`,
+        timestamp: now,
+      };
+    }
+
+    const withinCooldown =
+      this.lastEmittedLabel === winningLabel && now - this.lastEmittedAt < this.config.cooldownMs;
+
+    const isNewStabilizedEvent = !withinCooldown && this.lastEmittedLabel !== winningLabel
+      ? true
+      : this.lastEmittedLabel === winningLabel && now - this.lastEmittedAt >= this.config.cooldownMs;
+
+    if (isNewStabilizedEvent) {
+      this.lastEmittedLabel = winningLabel;
+      this.lastEmittedAt = now;
+    }
+
     return {
       status: 'recognized',
-      recognizedText: prediction.label,
-      confidence: Math.max(0, Math.min(1, prediction.confidence)),
+      recognizedText: winningLabel,
+      confidence: Number(avgConf.toFixed(4)),
       modelName: this.activeModel.metadata.name,
-      message: `Recognized via ${this.activeModel.metadata.name}`,
+      modelVersion: this.activeModel.metadata.version,
+      inferenceLatencyMs: prediction.latencyMs,
+      isNewStabilizedEvent,
+      alternatives: prediction.alternatives,
+      message: `Recognized via ${this.activeModel.metadata.name} v${this.activeModel.metadata.version}`,
       timestamp: now,
     };
   }

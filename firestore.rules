@@ -1,0 +1,405 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Shared Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'dell23050802@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isNum(val) {
+      return val is int || val is float;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidPrivateProfile(data, uid) {
+      return data.keys().hasAll([
+        'uid',
+        'preferredSignerId',
+        'consentAccepted',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'uid',
+        'email',
+        'preferredSignerId',
+        'consentAccepted',
+        'consentTimestamp',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.uid is string && data.uid == uid && data.uid == request.auth.uid
+      && data.preferredSignerId is string
+      && data.preferredSignerId.size() >= 1
+      && data.preferredSignerId.size() <= 48
+      && data.consentAccepted is bool
+      && (!('email' in data) || (data.email is string && data.email.size() <= 200))
+      && (!('consentTimestamp' in data) || data.consentTimestamp == null || isNum(data.consentTimestamp))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidFirstFrameShape(frames) {
+      return frames is list
+        && frames.size() >= 1
+        && frames.size() <= 64
+        && frames[0] is map
+        && frames[0].keys().hasAll([
+          'frameIndex',
+          'timestamp',
+          'relativeTimeMs',
+          'handCount',
+          'handednessOrder',
+          'hands'
+        ])
+        && frames[0].frameIndex is int
+        && isNum(frames[0].timestamp)
+        && isNum(frames[0].relativeTimeMs)
+        && frames[0].handCount is int
+        && (frames[0].handCount == 1 || frames[0].handCount == 2)
+        && frames[0].handednessOrder is string
+        && frames[0].handednessOrder.size() >= 1
+        && frames[0].handednessOrder.size() <= 32
+        && frames[0].hands is list
+        && frames[0].hands.size() >= 1
+        && frames[0].hands.size() <= 2
+        && frames[0].hands[0] is map
+        && frames[0].hands[0].keys().hasAll([
+          'slotIndex',
+          'handedness',
+          'detectionScore',
+          'visibilityScore',
+          'landmarks'
+        ])
+        && frames[0].hands[0].landmarks is list
+        && frames[0].hands[0].landmarks.size() == 21;
+    }
+
+    function isValidSequenceDoc(data, sequenceId) {
+      return data.keys().hasAll([
+        'sequenceId',
+        'ownerUid',
+        'signerId',
+        'sessionId',
+        'label',
+        'verificationStatus',
+        'captureMode',
+        'frameCount',
+        'durationMs',
+        'handCountMode',
+        'dominantHandednessOrder',
+        'startedAt',
+        'endedAt',
+        'isoTimestamp',
+        'contentHash',
+        'isAnonymizedResearch',
+        'qualityGrade',
+        'qualityCompleteness',
+        'qualityVisibility',
+        'qualityStability',
+        'frames',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'sequenceId',
+        'ownerUid',
+        'signerId',
+        'sessionId',
+        'label',
+        'verificationStatus',
+        'captureMode',
+        'frameCount',
+        'durationMs',
+        'handCountMode',
+        'dominantHandednessOrder',
+        'startedAt',
+        'endedAt',
+        'isoTimestamp',
+        'contentHash',
+        'duplicateOfId',
+        'isAnonymizedResearch',
+        'qualityGrade',
+        'qualityCompleteness',
+        'qualityVisibility',
+        'qualityStability',
+        'frames',
+        'verifiedBy',
+        'verifiedAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.sequenceId)
+      && data.sequenceId == sequenceId
+      && isValidId(data.ownerUid)
+      && data.signerId is string && data.signerId.size() >= 1 && data.signerId.size() <= 48
+      && data.sessionId is string && data.sessionId.size() >= 1 && data.sessionId.size() <= 64
+      && data.label is string && data.label.size() >= 1 && data.label.size() <= 80
+      && data.verificationStatus in ['unverified', 'needs_review', 'verified']
+      && data.captureMode in ['sequence', 'snapshot']
+      && data.frameCount is int && data.frameCount >= 1 && data.frameCount <= 64
+      && isNum(data.durationMs) && data.durationMs >= 0 && data.durationMs <= 600000
+      && data.handCountMode in ['one-hand', 'two-hand', 'mixed']
+      && data.dominantHandednessOrder is string
+      && data.dominantHandednessOrder.size() >= 1
+      && data.dominantHandednessOrder.size() <= 32
+      && isNum(data.startedAt)
+      && isNum(data.endedAt)
+      && data.isoTimestamp is string && data.isoTimestamp.size() >= 1 && data.isoTimestamp.size() <= 40
+      && data.contentHash is string
+      && data.contentHash.size() >= 1
+      && data.contentHash.size() <= 64
+      && data.contentHash.matches('^[a-zA-Z0-9_\\-]+$')
+      && (!('duplicateOfId' in data) || data.duplicateOfId == null || (data.duplicateOfId is string && data.duplicateOfId.size() <= 128))
+      && data.isAnonymizedResearch is bool
+      && data.qualityGrade in ['high', 'medium', 'low']
+      && isNum(data.qualityCompleteness) && data.qualityCompleteness >= 0 && data.qualityCompleteness <= 1
+      && isNum(data.qualityVisibility) && data.qualityVisibility >= 0 && data.qualityVisibility <= 1
+      && isNum(data.qualityStability) && data.qualityStability >= 0 && data.qualityStability <= 1
+      && isValidFirstFrameShape(data.frames)
+      && data.frameCount == data.frames.size()
+      && (!('verifiedBy' in data) || data.verifiedBy == null || (data.verifiedBy is string && data.verifiedBy.size() <= 64))
+      && (!('verifiedAt' in data) || data.verifiedAt == null || isNum(data.verifiedAt))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidSequenceHashDoc(data, hashDocId) {
+      return data.keys().hasAll([
+        'hashDocId',
+        'ownerUid',
+        'sequenceId',
+        'contentHash',
+        'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'hashDocId',
+        'ownerUid',
+        'sequenceId',
+        'contentHash',
+        'createdAt'
+      ])
+      && isValidId(data.hashDocId)
+      && data.hashDocId == hashDocId
+      && isValidId(data.ownerUid)
+      && data.ownerUid == request.auth.uid
+      && isValidId(data.sequenceId)
+      && isValidId(data.contentHash)
+      && hashDocId == (request.auth.uid + '_' + data.contentHash)
+      && data.createdAt is timestamp;
+    }
+
+    function isValidContributorStat(data, uid) {
+      return data.keys().hasAll([
+        'ownerUid',
+        'signerAlias',
+        'sequenceCount',
+        'verifiedCount',
+        'isPublicResearchStat',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerUid',
+        'signerAlias',
+        'sequenceCount',
+        'verifiedCount',
+        'isPublicResearchStat',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerUid)
+      && data.ownerUid == uid
+      && data.signerAlias is string && data.signerAlias.size() >= 1 && data.signerAlias.size() <= 48
+      && data.sequenceCount is int && data.sequenceCount >= 0 && data.sequenceCount <= 100000
+      && data.verifiedCount is int && data.verifiedCount >= 0 && data.verifiedCount <= 100000
+      && data.isPublicResearchStat is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Strictly read-only server-provisioned admin role markers
+    match /admins/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list, write: if false;
+    }
+
+    // PII-Isolated Private Contributor Profile
+    match /contributors/{uid}/private/{profileId} {
+      allow get: if isSignedIn() && isValidId(uid) && isValidId(profileId) && (isOwner(uid) || isAdmin());
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && profileId == 'info'
+        && isOwner(uid)
+        && isValidPrivateProfile(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && profileId == 'info'
+        && isValidPrivateProfile(incoming(), uid)
+        && (
+          isAdmin() || (
+            isOwner(uid)
+            && incoming().uid == existing().uid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'email',
+              'preferredSignerId',
+              'consentAccepted',
+              'consentTimestamp',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(uid) && (isOwner(uid) || isAdmin());
+    }
+
+    // Sanitized Hand-Landmark Sequences
+    match /sequences/{sequenceId} {
+      allow get: if isSignedIn() && isValidId(sequenceId) && (
+        existing().ownerUid == request.auth.uid ||
+        (isVerifiedUser() && existing().isAnonymizedResearch == true) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerUid == request.auth.uid ||
+        (isVerifiedUser() && existing().isAnonymizedResearch == true) ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(sequenceId)
+        && isValidSequenceDoc(incoming(), sequenceId)
+        && incoming().ownerUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/sequenceHashes/$(request.auth.uid + '_' + incoming().contentHash));
+      allow update: if isVerifiedUser()
+        && isValidId(sequenceId)
+        && isValidSequenceDoc(incoming(), sequenceId)
+        && (
+          isAdmin() || (
+            existing().ownerUid == request.auth.uid
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().sequenceId == existing().sequenceId
+            && incoming().contentHash == existing().contentHash
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'verificationStatus',
+                'verifiedBy',
+                'verifiedAt',
+                'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'label',
+                'updatedAt'
+              ]) ||
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'isAnonymizedResearch',
+                'updatedAt'
+              ])
+            )
+          )
+        );
+      allow delete: if isVerifiedUser()
+        && isValidId(sequenceId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Deduplication Hash Locks paired atomically with Sequence Creation
+    match /sequenceHashes/{hashDocId} {
+      allow get: if isSignedIn() && isValidId(hashDocId) && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerUid == request.auth.uid || isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(hashDocId)
+        && isValidSequenceHashDoc(incoming(), hashDocId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerifiedUser()
+        && isValidId(hashDocId)
+        && (existing().ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Anonymized Research Contributor Counters
+    match /contributorStats/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        isOwner(uid) ||
+        (isVerifiedUser() && existing().isPublicResearchStat == true) ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().ownerUid == request.auth.uid ||
+        (isVerifiedUser() && existing().isPublicResearchStat == true) ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidContributorStat(incoming(), uid)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isValidContributorStat(incoming(), uid)
+        && (
+          isAdmin() || (
+            isOwner(uid)
+            && incoming().ownerUid == existing().ownerUid
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'signerAlias',
+              'sequenceCount',
+              'verifiedCount',
+              'isPublicResearchStat',
+              'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(uid) && (isOwner(uid) || isAdmin());
+    }
+  }
+}

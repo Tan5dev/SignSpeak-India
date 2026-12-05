@@ -12,6 +12,7 @@ const NAV_ITEMS: Array<{ id: PageId; label: string }> = [
   { id: 'home', label: 'Home' },
   { id: 'translator', label: 'Live Translator' },
   { id: 'dataset', label: 'Dataset' },
+  { id: 'research', label: 'Research' },
   { id: 'library', label: 'ISL Library' },
   { id: 'about', label: 'About' },
   { id: 'team', label: 'Team' },

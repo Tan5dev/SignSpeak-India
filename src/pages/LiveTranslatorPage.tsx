@@ -1,10 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Camera,
   CameraOff,
   CheckCircle2,
   Code2,
+  Cpu,
   Eye,
   EyeOff,
   FlipHorizontal2,
@@ -14,11 +16,19 @@ import {
   Loader2,
   RotateCcw,
   Trash2,
+  Upload,
   Volume2,
   VolumeX,
+  XCircle,
 } from 'lucide-react';
 import { useHandTrackingCamera } from '../hooks/useHandTrackingCamera';
+import {
+  ContinuousISLSession,
+  type BoundaryState,
+  type ContinuousSignToken,
+} from '../services/recognition/ContinuousISLArchitecture';
 import { islRecognitionEngine } from '../services/recognition/ISLGestureRecognizer';
+import { TfjsISLModel } from '../services/recognition/TfjsISLModel';
 import { speechService } from '../services/speech/SpeechService';
 import type {
   DetectedHand,
@@ -51,12 +61,53 @@ export const LiveTranslatorPage: React.FC = () => {
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
 
-  // Translation history
+  // Translation history & ML integration state
   const [history, setHistory] = useState<TranslationHistoryItem[]>([]);
+  const [modelVersionTag, setModelVersionTag] = useState<string>(
+    () => islRecognitionEngine.getModelMetadata().version
+  );
+  const [isModelConnected, setIsModelConnected] = useState<boolean>(() =>
+    islRecognitionEngine.hasConnectedModel()
+  );
+  const [isLoadingModel, setIsLoadingModel] = useState<boolean>(false);
+  const [modelLoadError, setModelLoadError] = useState<string | null>(null);
+  const [confidenceThreshold, setConfidenceThreshold] = useState<number>(0.65);
+  const [cooldownMs, setCooldownMs] = useState<number>(2200);
+  const [autoSpeakStabilized, setAutoSpeakStabilized] = useState<boolean>(true);
+  const [inferenceLatencyMs, setInferenceLatencyMs] = useState<number | null>(null);
+
+  // Continuous ISL Segmentation (Phase 6)
+  const [showContinuousPanel, setShowContinuousPanel] = useState<boolean>(false);
+  const [boundaryState, setBoundaryState] = useState<BoundaryState>('idle');
+  const [motionEnergy, setMotionEnergy] = useState<number>(0);
+  const [continuousTokens, setContinuousTokens] = useState<ContinuousSignToken[]>([]);
 
   const lastEvalTimeRef = useRef<number>(0);
+  const modelFilesInputRef = useRef<HTMLInputElement | null>(null);
+  const continuousSessionRef = useRef<ContinuousISLSession>(
+    new ContinuousISLSession({ confidenceThreshold: 0.65 })
+  );
+  const autoSpeakRef = useRef<boolean>(autoSpeakStabilized);
+  const selectedVoiceRef = useRef<string>(selectedVoiceURI);
+  const speechRateRef = useRef<number>(speechRate);
 
-  const hasConnectedModel = islRecognitionEngine.hasConnectedModel();
+  useEffect(() => {
+    autoSpeakRef.current = autoSpeakStabilized;
+  }, [autoSpeakStabilized]);
+
+  useEffect(() => {
+    selectedVoiceRef.current = selectedVoiceURI;
+  }, [selectedVoiceURI]);
+
+  useEffect(() => {
+    speechRateRef.current = speechRate;
+  }, [speechRate]);
+
+  useEffect(() => {
+    islRecognitionEngine.configure({ confidenceThreshold, cooldownMs });
+  }, [confidenceThreshold, cooldownMs]);
+
+  const hasConnectedModel = isModelConnected;
   const modelMeta = islRecognitionEngine.getModelMetadata();
 
   // Load English TTS voices
@@ -103,10 +154,21 @@ export const LiveTranslatorPage: React.FC = () => {
   );
 
   const handleHandsFrame = useCallback(
-    (hands: DetectedHand[]) => {
+    (hands: DetectedHand[], timestampMs: number) => {
       const now = performance.now();
       if (now - lastEvalTimeRef.current < 90) return;
       lastEvalTimeRef.current = now;
+
+      // Update Continuous Segmentation state in parallel (runs locally on landmarks)
+      void continuousSessionRef.current
+        .processFrame(hands, timestampMs, islRecognitionEngine.getActiveModel())
+        .then((segResult) => {
+          setBoundaryState(segResult.boundaryState);
+          setMotionEnergy(segResult.motionEnergy);
+          if (segResult.newToken) {
+            setContinuousTokens(segResult.tokens);
+          }
+        });
 
       if (hands.length === 0) {
         setRecognitionStatus('no_hand');
@@ -116,24 +178,44 @@ export const LiveTranslatorPage: React.FC = () => {
       }
 
       void islRecognitionEngine.evaluate(hands).then((evalResult) => {
+        if (typeof evalResult.inferenceLatencyMs === 'number') {
+          setInferenceLatencyMs(evalResult.inferenceLatencyMs);
+        }
+
         if (evalResult.status === 'model_not_connected') {
           setRecognitionStatus('landmarks_no_model');
           setStatusDetail('Landmarks detected – recognition model not connected');
           setConfidence(null);
+        } else if (evalResult.status === 'unknown_sign') {
+          setRecognitionStatus('unknown_sign');
+          setStatusDetail(evalResult.message);
+          setConfidence(evalResult.confidence);
         } else if (evalResult.status === 'recognized' && evalResult.recognizedText) {
           setRecognitionStatus('recognized');
           setStatusDetail(evalResult.message);
           setConfidence(evalResult.confidence);
-          setRecognizedText((prev) => {
-            if (prev === evalResult.recognizedText) return prev;
+          setRecognizedText(evalResult.recognizedText);
+
+          if (evalResult.isNewStabilizedEvent) {
             appendHistory(
-              evalResult.recognizedText ?? '',
+              evalResult.recognizedText,
               evalResult.confidence,
               'isl-model',
               hands.length
             );
-            return evalResult.recognizedText ?? '';
-          });
+            if (autoSpeakRef.current && speechService.isSupported()) {
+              speechService.speak(evalResult.recognizedText, {
+                voiceURI: selectedVoiceRef.current,
+                rate: speechRateRef.current,
+                onStart: () => setIsSpeaking(true),
+                onEnd: () => setIsSpeaking(false),
+                onError: (msg) => {
+                  setIsSpeaking(false);
+                  setSpeechError(msg);
+                },
+              });
+            }
+          }
         } else {
           setRecognitionStatus('landmarks_no_model');
           setStatusDetail(evalResult.message);
@@ -145,7 +227,11 @@ export const LiveTranslatorPage: React.FC = () => {
 
   const handleCameraStopped = useCallback(() => {
     islRecognitionEngine.clearBuffer();
+    continuousSessionRef.current.boundaryDetector.reset();
+    setBoundaryState('idle');
+    setMotionEnergy(0);
     setConfidence(null);
+    setInferenceLatencyMs(null);
     setRecognitionStatus('camera_off');
     setStatusDetail(
       'Camera inactive. Click Start Camera to begin browser hand landmark tracking.'
@@ -228,6 +314,39 @@ export const LiveTranslatorPage: React.FC = () => {
     setIsSpeaking(false);
   };
 
+  const handleUploadTfjsBundle = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = event.target.files;
+    if (!fileList || fileList.length === 0) return;
+    setIsLoadingModel(true);
+    setModelLoadError(null);
+
+    try {
+      const tfjsModel = await TfjsISLModel.fromBrowserFiles(fileList);
+      await islRecognitionEngine.registerModel(tfjsModel);
+      setIsModelConnected(islRecognitionEngine.hasConnectedModel());
+      setModelVersionTag(tfjsModel.metadata.version);
+      setStatusDetail(
+        `Loaded ${tfjsModel.metadata.name} v${tfjsModel.metadata.version} (${tfjsModel.metadata.supportedLabels.length} signs).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load TensorFlow.js bundle.';
+      setModelLoadError(msg);
+    } finally {
+      setIsLoadingModel(false);
+      event.target.value = '';
+    }
+  };
+
+  const handleDisconnectModel = () => {
+    islRecognitionEngine.disconnectModel();
+    setIsModelConnected(false);
+    setModelVersionTag('0.0.0');
+    setRecognizedText('');
+    setConfidence(null);
+    setInferenceLatencyMs(null);
+    setModelLoadError(null);
+  };
+
   const landmarkCount = detectedHands.reduce((sum, hand) => sum + hand.landmarks.length, 0);
 
   const renderStatusIndicator = () => {
@@ -242,6 +361,12 @@ export const LiveTranslatorPage: React.FC = () => {
         return {
           icon: <Hand className="w-4 h-4 text-amber-300 shrink-0" />,
           label: 'Landmarks Detected',
+          toneClass: 'text-amber-200 border-amber-400/30 bg-amber-400/10',
+        };
+      case 'unknown_sign':
+        return {
+          icon: <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />,
+          label: 'Unknown / Low Confidence',
           toneClass: 'text-amber-200 border-amber-400/30 bg-amber-400/10',
         };
       case 'recognized':
@@ -290,23 +415,85 @@ export const LiveTranslatorPage: React.FC = () => {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 shrink-0">
-          <div className="text-xs text-slate-300 px-3 py-2 rounded-lg glass-panel-subtle flex items-center gap-2">
-            <span className="text-slate-400">Model Slot:</span>
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <div className="text-xs text-slate-300 px-3 py-2 rounded-lg glass-panel-subtle flex items-center gap-2 font-mono tabular-nums">
+            <Cpu className="w-3.5 h-3.5 text-cyan-300" />
+            <span className="text-slate-400">Model:</span>
             <span className={hasConnectedModel ? 'text-emerald-300 font-medium' : 'text-amber-300 font-medium'}>
-              {hasConnectedModel ? modelMeta.name : 'Not Connected'}
+              {hasConnectedModel ? `${modelMeta.name} v${modelVersionTag}` : 'Not Connected'}
             </span>
+            {inferenceLatencyMs !== null && (
+              <span className="text-cyan-300">· {inferenceLatencyMs} ms</span>
+            )}
           </div>
+
+          <input
+            ref={modelFilesInputRef}
+            type="file"
+            multiple
+            accept=".json,.bin"
+            onChange={(e) => void handleUploadTfjsBundle(e)}
+            className="hidden"
+          />
+
+          <button
+            type="button"
+            disabled={isLoadingModel}
+            onClick={() => modelFilesInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold border border-cyan-400/35 bg-cyan-400/15 text-cyan-200 hover:bg-cyan-400/25 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {isLoadingModel ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Upload className="w-3.5 h-3.5" />
+            )}
+            <span>{hasConnectedModel ? 'Switch TF.js Model' : 'Load TF.js Model'}</span>
+          </button>
+
+          {hasConnectedModel && (
+            <button
+              type="button"
+              onClick={handleDisconnectModel}
+              className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-rose-400/30 bg-rose-500/10 text-rose-200 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <XCircle className="w-3.5 h-3.5" />
+              <span>Unload</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setShowContinuousPanel((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              showContinuousPanel
+                ? 'border-cyan-400/40 bg-cyan-400/15 text-cyan-200'
+                : 'border-slate-700 bg-slate-900/70 text-slate-300 hover:text-slate-100'
+            }`}
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span>Continuous ISL</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowModelContract((prev) => !prev)}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border border-cyan-400/25 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-cyan-400/25 bg-cyan-400/10 text-cyan-200 hover:bg-cyan-400/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Code2 className="w-4 h-4" />
-            <span>{showModelContract ? 'Hide Model Contract' : 'Model Interface'}</span>
+            <Code2 className="w-3.5 h-3.5" />
+            <span>{showModelContract ? 'Hide Contract' : 'Model API'}</span>
           </button>
         </div>
       </div>
+
+      {modelLoadError && (
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-500/10 border border-rose-400/30 px-4 py-3 flex items-center gap-2.5 text-xs text-rose-200"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>{modelLoadError}</span>
+        </div>
+      )}
 
       {/* Optional Collapsible Model Contract Spec */}
       {showModelContract && (
@@ -590,6 +777,54 @@ export const LiveTranslatorPage: React.FC = () => {
                   }}
                 />
               </div>
+
+              {/* Threshold, Cooldown & Auto-Speak Controls */}
+              <div className="pt-2 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-slate-400">
+                    <label htmlFor="conf-threshold-range">Min Confidence</label>
+                    <span className="font-mono tabular-nums text-cyan-300">
+                      {Math.round(confidenceThreshold * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    id="conf-threshold-range"
+                    type="range"
+                    min={0.45}
+                    max={0.95}
+                    step={0.05}
+                    value={confidenceThreshold}
+                    onChange={(e) => setConfidenceThreshold(Number(e.target.value))}
+                    className="w-full accent-cyan-400 cursor-pointer"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="cooldown-select" className="block text-slate-400">
+                    Speech Cooldown
+                  </label>
+                  <select
+                    id="cooldown-select"
+                    value={cooldownMs}
+                    onChange={(e) => setCooldownMs(Number(e.target.value))}
+                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#050C1B] border border-slate-700/80 text-xs text-slate-100 font-mono tabular-nums focus:border-cyan-400 focus:outline-none"
+                  >
+                    <option value={1500}>1.5s cooldown</option>
+                    <option value={2200}>2.2s cooldown</option>
+                    <option value={3500}>3.5s cooldown</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 cursor-pointer text-xs text-slate-300 pt-1">
+                <input
+                  type="checkbox"
+                  checked={autoSpeakStabilized}
+                  onChange={(e) => setAutoSpeakStabilized(e.target.checked)}
+                  className="w-4 h-4 accent-cyan-400 rounded cursor-pointer"
+                />
+                <span>Auto-speak stabilized model predictions (respects cooldown)</span>
+              </label>
             </div>
 
             {/* Decoupled Text-to-Speech Section */}
@@ -773,6 +1008,89 @@ export const LiveTranslatorPage: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* Phase 6: Experimental Continuous ISL Segmentation & Non-Manual Feature Architecture */}
+      {showContinuousPanel && (
+        <div className="glass-panel rounded-2xl p-5 space-y-4">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <h2 className="font-display text-base font-semibold text-slate-100">
+                Continuous ISL Segmentation & Phrase Buffer (Experimental Architecture)
+              </h2>
+              <p className="text-xs text-slate-300 max-w-3xl">
+                Monitors inter-frame kinetic motion energy to segment sign boundaries without
+                claiming isolated concatenated glosses constitute full grammatical ISL translation.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                continuousSessionRef.current.clearPhrase();
+                setContinuousTokens([]);
+              }}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer self-start md:self-auto"
+            >
+              Reset Gloss Buffer
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-3">
+              <span className="text-slate-400 block">Boundary State</span>
+              <span className="font-mono font-semibold text-cyan-300 uppercase mt-1 block">
+                {boundaryState}
+              </span>
+            </div>
+            <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-3">
+              <span className="text-slate-400 block">Normalized Motion Energy</span>
+              <span className="font-mono tabular-nums font-semibold text-slate-100 mt-1 block">
+                {motionEnergy.toFixed(3)} rad/s
+              </span>
+            </div>
+            <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-3">
+              <span className="text-slate-400 block">Non-Manual Features (Face / Pose)</span>
+              <span className="font-mono text-amber-300 mt-1 block">
+                {continuousSessionRef.current.nonManualExtractor.isAvailable()
+                  ? 'Active'
+                  : 'Interface Ready (Not Connected)'}
+              </span>
+            </div>
+          </div>
+
+          <div className="rounded-xl bg-[#050C1B] border border-slate-800 p-3.5 space-y-2">
+            <span className="text-xs font-medium text-slate-300 block">
+              Segmented Sign Tokens & Uncertainty Log
+            </span>
+            {continuousTokens.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                Perform sequential signing gestures separated by brief pauses to observe boundary
+                segmentation here.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {continuousTokens.map((tok) => (
+                  <div
+                    key={tok.tokenId}
+                    className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono tabular-nums ${
+                      tok.status === 'classified' && !tok.isUncertain
+                        ? 'bg-emerald-500/10 border-emerald-400/30 text-emerald-200'
+                        : 'bg-amber-500/10 border-amber-400/30 text-amber-200'
+                    }`}
+                  >
+                    <span>{tok.gloss}</span>
+                    {tok.confidence !== null && (
+                      <span className="text-slate-400 ml-1.5">
+                        {(tok.confidence * 100).toFixed(0)}%
+                      </span>
+                    )}
+                    <span className="text-slate-500 ml-1.5">({tok.frameCount}f)</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </section>
   );
 };
